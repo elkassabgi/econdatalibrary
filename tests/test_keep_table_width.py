@@ -206,8 +206,48 @@ def test_the_gap_behind_a_row_of_one_series_is_asked_again(env):
     assert env.held() == {**FULL, **{y: 36 for y in NEW}}, (res.status, res.error, pub.widths())
 
 
-def test_one_period_over_the_limit_is_named_and_the_last_date_stays(env):
+def test_one_period_over_the_limit_comes_in_blocks(env):
     env.store(OLD)
+    pub = Pub()
+    res = env.run(pub, limit=30)
+    assert env.held() == {**FULL, **{y: 36 for y in NEW}} and res.status != "partial", (res.status, res.error)
+    assert all(n * len(years) <= 30 and len(years) == 1 for n, years in pub.widths()), pub.widths()
+
+
+@pytest.mark.parametrize("n", [0, 1, 2, 3])
+def test_a_block_that_does_not_come_stores_no_half_period(env, n):
+    env.store(OLD)
+    res = env.run(Pub(refuse_after=n), limit=30)
+    assert env.held() == FULL and res.status == "partial", (env.held(), res.status, res.error)
+    env.run(Pub(), limit=30)                                       # and the whole of it comes later
+    assert env.held() == {**FULL, **{y: 36 for y in NEW}}
+
+
+def test_the_periods_that_do_not_fit_come_in_later_passes(env, monkeypatch):
+    env.store(OLD)
+    monkeypatch.setattr(W, "PERIOD_PARTS", 2)
+    res = env.run(Pub(), limit=30)
+    assert res.status == "partial" and "newer period(s) not asked yet" in res.error, (res.status, res.error)
+    assert env.held() == {**FULL, NEW[0]: 36}, env.held()          # one period in each pass, never a half one
+    env.run(Pub(), limit=30)
+    assert env.held() == {**FULL, **{y: 36 for y in NEW}}, env.held()
+    pub = Pub()
+    env.run(pub, limit=30)                                         # nothing newer: no blocks for the last period again
+    assert len(pub.asked) <= 1, pub.widths()
+
+
+def test_the_blocks_have_each_cell_once_and_are_as_few_as_they_can():
+    w = W.Width("scb")
+    lists = {"A": [f"a{i}" for i in range(613)], "B": [f"b{i}" for i in range(97)], "C": list("xyz")}
+    b = w._cut(lists, 10_000)
+    cells = [c for x in b for c in itertools.product(x["A"], x["B"], x["C"])]
+    assert len(cells) == len(set(cells)) == 613 * 97 * 3 and all(len(x["A"]) * len(x["B"]) * len(x["C"]) <= 10_000 for x in b)
+    assert len(b) == 19                                            # 178,383 cells: 18 is the least
+
+
+def test_one_period_over_the_limit_of_a_pass_is_named_and_the_last_date_stays(env, monkeypatch):
+    env.store(OLD)
+    monkeypatch.setattr(W, "PERIOD_CELLS", 35)
     pub = Pub()
     if env.source in ("ssb", "stat_estonia", "stat_slovenia", "statfin"):      # not their higher limit here either
         assert not W.PUBLISHER_CELLS
@@ -343,8 +383,9 @@ def test_a_dimension_held_at_one_value_keeps_it_and_the_others_are_asked_whole()
     var = Pub(reg=REG + ["new"], years=["2025"]).variables("T")
     parts = w.plan("T1", _q(["r1"], ["1"], ["2025"]), var, "T", _parse, 20)
     assert parts == [_q(REG + ["new"], ["2"], ["2025"])]
-    with pytest.raises(W.Narrow, match=r"T1: 12 series held.*takes 1;.*is 13 cells, over the limit of 12"):
-        w.plan("T1", _q(["r1"], ["1"], ["2025"]), var, "T", _parse, 12)
+    newer = Pub(reg=REG + ["new"], years=["2025", "2026"]).variables("T"); parts = w.plan("T1", _q(["r1"], ["1"], ["2025", "2026"]), newer, "T", _parse, 12)
+    assert [r for p in parts for r in p[0]["selection"]["values"]] == REG + ["new"] and len(parts) == 2
+    assert all([x["selection"]["values"] for x in p[1:]] == [["2"], ["2026"]] for p in parts)      # SEX is still 2
 
 
 def test_a_held_value_that_left_the_publisher_gives_the_fetchers_own_value():
@@ -443,8 +484,16 @@ def test_a_new_table_over_the_limit_comes_whole(env):
     assert [y for _, ys in _mine(pub) for y in ys] == [str(y) for y in OLD + NEW], "the oldest first, each one time"
 
 
-def test_a_new_table_with_one_period_over_the_limit_is_named_and_not_cut(env, capsys):
+def test_a_new_table_with_one_period_over_the_limit_comes_whole_in_blocks(env):
     _another_table(env)
+    pub = Pub()
+    res = env.run(pub, limit=30)
+    assert _of_table(env) == {y: 36 for y in OLD + NEW} and all(n * len(y) <= 30 for n, y in pub.widths()), (res.error, pub.widths())
+
+
+def test_a_new_table_that_is_too_large_is_named_and_not_cut(env, monkeypatch, capsys):
+    _another_table(env)
+    monkeypatch.setattr(W, "NEW_CELLS", 100)
     pub = Pub()
     res = env.run(pub, limit=30)
     assert _mine(pub) == [] and _of_table(env) == {}, pub.widths()
@@ -456,6 +505,7 @@ def test_a_new_table_with_one_period_over_the_limit_is_named_and_not_cut(env, ca
 
 def test_a_table_that_is_decided_as_too_large_is_in_the_log_only(env, monkeypatch, capsys):
     _another_table(env)
+    monkeypatch.setattr(W, "NEW_CELLS", 100)
     monkeypatch.setattr(W, "NOT_HELD", {(env.m._WIDTH.source, x): "why" for x in (env.name, env.prefix)})
     res = env.run(Pub(), limit=30)
     assert "1 new and too large" not in (res.error or "") and "(NOT_HELD)" in capsys.readouterr().out, res.error
@@ -662,6 +712,27 @@ def _small():
     q = [{"code": x["code"], "selection": {"filter": "item", "values": x["values"] if x["code"] != "T" else ["2021"]}} for x in v]
     w.plan("t", q, v, "T", lambda c: dt.date(int(c), 1, 1), 100)
     return w, q, v
+
+
+def test_the_measures_of_latvia_are_never_cut(monkeypatch, tmp_path):
+    """One of several measures comes back without its code. A new measure is asked with the known ones, and only its rows are kept."""
+    monkeypatch.setattr(W.config, "source_dir", lambda s: str(tmp_path))
+    w = W.Width("stat_latvia")
+    b = w._cut({"ContentsCode": list("abcdefgh"), "R": [str(i) for i in range(9)]}, 20)
+    assert all(x["ContentsCode"] == list("abcdefgh") and len(x["R"]) <= 2 for x in b) and sum(len(x["R"]) for x in b) == 9
+    b = w._cut({"ContentsCode": ["a"], "R": [str(i) for i in range(5000)]}, 100_000)
+    assert max(len(x["R"]) for x in b) < 3600 and sum(len(x["R"]) for x in b) == 5000
+    v = [{"code": "ContentsCode", "values": list("ab")}, {"code": "T", "values": ["2019", "2020", "2021"]}]
+    q = [{"code": x["code"], "selection": {"filter": "item", "values": x["values"] if x["code"] != "T" else ["2021"]}} for x in v]
+    day = lambda c: dt.date(int(c), 1, 1)  # noqa: E731
+    w.read({"t:ContentsCode=a": day("2020")}, lambda k: "t", {"t": day("2020")})
+    w.plan("t", q, v, "T", day, 100)
+
+    def ask(query):
+        assert query[0]["selection"]["values"] == ["a", "b"]
+        return [(f"t:ContentsCode={c}", day(y), 1.0) for c in "ab" for y in query[1]["selection"]["values"]]
+    got = w.older("t", [(f"t:ContentsCode={c}", day("2021"), 1.0) for c in "ab"], ask)
+    assert sorted(got) == [("t:ContentsCode=b", day(y), 1.0) for y in ("2019", "2020")]
 
 
 def test_two_new_codes_are_asked_without_a_cell_twice():

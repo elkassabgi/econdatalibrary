@@ -40,8 +40,13 @@ Width() answers three questions for one source:
           A timeout, 429 or 5xx stores nothing of the table; it is asked again. Too many cells: up to PROBES older
           periods, spread over the past, the newest one included, are asked first; with no number in them the code
           begins now. When the time of the pass is too short for the requests, the table is deferred (Later).
-  Narrow  raised by plan() when one period in the stored grain is over the limit (for a table that was set back: only
-          booked, the own request goes). The stored rows stay, the last date
+          ONE PERIOD OVER THE LIMIT is asked in blocks: the longest lists are cut, each block is under the limit. The
+          oldest periods first, as many as fit in PERIOD_CELLS and PERIOD_PARTS. All or nothing: a half period would
+          move the last date and leave a hole. The last stored period is not asked again in blocks (it could cost 60
+          requests in each pass): with no newer period the fetcher's own small request passes. A correction of that
+          period comes when the whole table is read again.
+  Narrow  raised by plan() when one period in the stored grain is over PERIOD_CELLS or PERIOD_PARTS (for a table that was
+          set back: one period over the limit is only booked, the own request goes). The stored rows stay, the last date
           does not move, and the pass is partial and names the table with both counts until a person decides: a load
           in parts, or the smaller grain on purpose.
 
@@ -69,6 +74,12 @@ MOST_CELLS = 1_000_000       # of ours, for the memory and the time of one answe
 
 NEW_CELLS = 2_000_000        # a table that we never held and that is larger is not taken by a pass (memory: an estimate)
 NEW_PARTS = 40               # and not one that needs more requests
+PERIOD_CELLS = 5_000_000     # the same two limits for the newer periods of a held table, one period alone over the limit
+PERIOD_PARTS = 60
+# Latvia (read 2026-12-24): one of several measures comes back as "EliminatedValue", so this list is never cut; and at most
+# so many codes in one request.
+WHOLE_LISTS = {"stat_latvia": ("ContentsCode",)}
+MOST_CODES = {"stat_latvia": 4_000}
 REFUSED_DAYS = 7
 REFUSED_FILE = "_refused_new_tables.json"     # {table: {"days": different days with a refusal, "last": the newest}}
 LEFT_FILE = "_new_codes_left_out.json"         # {table: {list: [codes]}}
@@ -137,6 +148,7 @@ class Width:
         self.source = source
         self.held: dict[str, int] = {}        # table -> series held in its last full period
         self.keys: dict[str, list] = {}       # table -> the keys of these series
+        self.until: dict[str, dt.date] = {}   # table -> its last full period
         self.newest: dict[str, dt.date] = {}  # table that read() set back -> its newest stored date
         self.left: dict[str, str] = {}        # table -> what this pass did not ask
         self.all: dict[str, list] = {}        # table -> the keys of all its stored series
@@ -144,6 +156,7 @@ class Width:
         self.series: dict[str, int] = {}      # table -> series stored, the ended ones too
         self.one: dict[str, int] = {}         # table held in one series -> the series that the publisher lists
         self.new: dict[str, int] = {}         # table of which nothing is stored, asked whole -> its requests
+        self.blocks: dict[str, int] = {}      # table whose periods are asked in blocks -> its requests
         self._refused: dict | None = None     # REFUSED_FILE, read when a new table is asked
         self._left_out: dict | None = None    # LEFT_FILE
         self._bad: set = set()                # files that could not be read: they are not written over
@@ -177,6 +190,7 @@ class Width:
             else:
                 full[table] = max(days[:2], key=n.get)
             self.held[table] = n[full[table]]
+            self.until[table] = full[table]
         self.keys.update({t: [] for t in full})
         self.all.update({t: [] for t in full})
         for key, d in last.items():
@@ -204,6 +218,7 @@ class Width:
         self.left.pop(table, None)
         self.one.pop(table, None)
         self.new.pop(table, None)
+        self.blocks.pop(table, None)
         sizes = {v.get("code"): len(v.get("values") or []) for v in variables if v.get("values")}
         asked = {q["code"]: q["selection"]["values"] for q in query}
         dims = [c for c in asked if c != time_code]
@@ -229,9 +244,22 @@ class Width:
             if newest:
                 self.left[table] = f"the gap of {held:,} series (one period is {full:,} cells, the limit {limit:,}) is"
                 return [query]
-            raise Narrow(f"{table}: {held:,} series held in the last full period, the request takes {n:,}; one period "
-                         f"in the stored grain is {full:,} cells, over the limit of {limit:,} - not asked, stored rows "
-                         f"kept, a person decides")
+            blocks = self._cut(values, limit)
+            fit = min(PERIOD_CELLS // full, PERIOD_PARTS // len(blocks))
+            if fit < 1:
+                raise Narrow(f"{table}: {held:,} series held in the last full period, the request takes {n:,}; one period "
+                             f"in the stored grain is {full:,} cells in {len(blocks):,} requests, over the limit of "
+                             f"{PERIOD_CELLS:,} cells or {PERIOD_PARTS} requests - not asked, stored rows kept, a job of "
+                             f"its own is needed")
+            times = sorted((c for c in asked[time_code] if (parse(c) or dt.date.max) > self.until[table]),
+                           key=lambda c: parse(c) or dt.date.max)
+            if not times:
+                return [query]
+            if len(times) > fit:
+                self.left[table] = f"{len(times) - fit} newer period(s)"
+            self.blocks[table] = len(blocks) * len(times[:fit])
+            self._in_time(table, self.blocks[table])
+            return [self._query(query, time_code, [c], b) for c in times[:fit] for b in blocks]
         times = sorted(asked[time_code], key=lambda c: parse(c) or dt.date.max)
         own = [c for c in times if newest and (parse(c) or dt.date.min) >= newest]
         parts, most = [times[i:i + step] for i in range(0, len(times), step)], MAX_PARTS - bool(own)
@@ -245,19 +273,24 @@ class Width:
         listed, limit = {v.get("code"): list(v.get("values") or []) for v in variables}, self.limit(ours)
         times = sorted(next(q for q in query if q["code"] == time_code)["selection"]["values"],
                        key=lambda c: parse(c) or dt.date.max)
-        step = limit // whole
-        parts = [times[i:i + step] for i in range(0, len(times), step)] if step else []
-        if not parts or whole * len(times) > NEW_CELLS or len(parts) > NEW_PARTS:
-            why = (f"{limit:,} cells for one period" if not parts else f"{NEW_CELLS:,} cells for a new table"
-                   if whole * len(times) > NEW_CELLS else f"{NEW_PARTS} requests for a new table")
+        large, parts = whole * len(times) > NEW_CELLS, []
+        for b in () if large else self._cut({q["code"]: listed[q["code"]] for q in query if q["code"] != time_code}, limit):
+            step = max(1, limit // prod(map(len, b.values())))
+            parts += [(b, times[i:i + step]) for i in range(0, len(times), step)]
+        if large or len(parts) > NEW_PARTS:
+            why = f"{NEW_CELLS:,} cells for a new table" if large else f"{NEW_PARTS} requests for a new table"
             raise TooLarge(self.source, table, f"a new table of {whole:,} series and {len(times):,} periods, over the limit "
                                                f"of {why} - nothing stored, a load in parts is needed")
         self.new[table] = len(parts)
         was = self._refusals().get(table)
         if was and was["days"] >= REFUSED_DAYS and (self._today() - dt.date.fromisoformat(was["last"])).days < 7:
             raise Refused(table, f"a new table, not asked again before 7 days after {was['last']} - nothing stored", was["days"])
-        return [[{"code": q["code"], "selection": {"filter": "item", "values":
-                  part if q["code"] == time_code else listed[q["code"]]}} for q in query] for part in parts]
+        return [self._query(query, time_code, part, b) for b, part in parts]
+
+    @staticmethod
+    def _query(query: list, time_code, times: list, values: dict) -> list:
+        return [{"code": q["code"], "selection": {"filter": "item", "values":
+                 times if q["code"] == time_code else values[q["code"]]}} for q in query]
 
     @staticmethod
     def _today() -> dt.date:
@@ -309,10 +342,13 @@ class Width:
             out.append(f"{LEFT_FILE} could not be read")
         return out
 
+    @staticmethod
+    def _has(key: str, lists: dict) -> bool:
+        return any(v in lists.get(c, ()) for c, _, v in (p.partition("=") for p in _DIM.split(key)[1:]))
+
     def _leave_out(self, table: str, rows: list, fresh: dict, why: str) -> list:
         """Takes the rows of the new codes out of `rows` and puts the codes on record. No known code left: a failure."""
-        known = [r for r in rows if not any(v in fresh.get(c, ()) for c, _, v in
-                                            (p.partition("=") for p in _DIM.split(r[0])[1:]))]
+        known = [r for r in rows if not self._has(r[0], fresh)]
         if not known:
             raise Narrow(f"{why} - and no known code has a row: nothing stored, a load is needed")
         kept = dict(self._lefts())
@@ -331,10 +367,13 @@ class Width:
         if isinstance(budget, (int, float)) and isinstance(t0, (int, float)):
             left = budget - (time.monotonic() - t0)
             if n * REQUEST_S > left:
-                raise Later(f"{table}: {n} request(s) for the older periods of new codes, {max(left, 0):.0f} s left")
+                raise Later(f"{table}: {n} request(s) belong together, {max(left, 0):.0f} s of the pass left")
 
-    def refused(self, table: str, part: int = 1) -> "Refused | None":
-        """What to book or raise when the publisher REFUSED a request (400, 403, 404) of a new table. None: not new."""
+    def refused(self, table: str, part: int = 1) -> Narrow | None:
+        """What to book or raise when the publisher REFUSED a request (400, 403, 404) of a new table, or a block of one
+        period. None: any other request, the fetcher's own rule."""
+        if table in self.blocks:
+            return Narrow(f"{table}: request {part} of {self.blocks[table]} for one period was refused - nothing stored")
         if table not in self.new:
             return None
         day, all_ = self._today().isoformat(), self._refusals()
@@ -362,6 +401,9 @@ class Width:
             c = q["code"]
             if c == time_code:
                 continue
+            if came.get(c) == {"EliminatedValue"}:        # Latvia, a list with one code: the answer does not name it
+                have[c] = q["selection"]["values"]
+                continue
             if c not in stored and c in came:
                 print(f"[{self.source}] {table}: the stored keys have no dimension {c!r} - older periods not asked", flush=True)
                 return []
@@ -374,9 +416,10 @@ class Width:
         times = [c for d, c in dated if first is not None and d < first]
         if not fresh or not times or time_code in stored:
             return []
-        limit, blocks, done = self.limit(ours), [], set()
+        limit, blocks, done, uncut = self.limit(ours), [], set(), WHOLE_LISTS.get(self.source, ())
         for c, new in fresh.items():                      # disjoint: a pair of two new codes is in the first block only
-            block = {k: new if k == c else [x for x in v if x not in fresh.get(k, ())] if k in done else v for k, v in have.items()}
+            block = {k: v if k in uncut else new if k == c else [x for x in v if x not in fresh.get(k, ())] if k in done else v
+                     for k, v in have.items()}
             done.add(c)
             if all(block.values()):
                 blocks += self._cut(block, limit)
@@ -403,27 +446,34 @@ class Width:
             r = self._part(b, part, query, time_code, ask, what)
             if r is None:
                 return self._leave_out(table, rows, fresh, f"{what}: refused by the publisher")
-            if r and large:
+            if large and any(self._has(x[0], fresh) for x in r):
                 return self._leave_out(table, rows, fresh, why)
             got += r
+        if any(c in uncut for c in fresh):                # asked with the known codes, which are stored already
+            got = [(k, d, v) for (k, d), v in {(k, d): v for k, d, v in got if self._has(k, fresh)}.items()]
         if large:
             print(f"[{self.source}] {what}: no number in {', '.join(some)}, so the code(s) begin now", flush=True)
         else:
             print(f"[{self.source}] {what}: asked in {len(asks)} request(s), {len(got):,} row(s)", flush=True)
         return got
 
-    @staticmethod
-    def _cut(block: dict, limit: int) -> list:
-        """The block in blocks of at most `limit` cells for one period: its longest lists are cut in halves."""
-        todo, out = [block], []
+    def _cut(self, block: dict, limit: int) -> list:
+        """The block in blocks of at most `limit` cells for one period: its longest list is cut in the longest pieces
+        that fit, or in halves when even one of its codes is over the limit; then the next longest."""
+        todo, out, uncut = [block], [], WHOLE_LISTS.get(self.source, ())
+        codes = MOST_CODES.get(self.source, 0) * 9 // 10 or None
         while todo:
             b = todo.pop()
-            if prod(map(len, b.values())) <= limit:
+            cells, many = prod(map(len, b.values())), sum(map(len, b.values()))
+            c = max((k for k in b if k not in uncut), key=lambda k: len(b[k]), default=None)
+            if (cells <= limit and (codes is None or many <= codes)) or c is None or len(b[c]) < 2:
                 out.append(b)
                 continue
-            c = max(b, key=lambda k: len(b[k]))
-            half = len(b[c]) // 2
-            todo += [{**b, c: b[c][half:]}, {**b, c: b[c][:half]}]
+            n = len(b[c])
+            size = limit // (cells // n) or (n + 1) // 2
+            if codes is not None:
+                size = min(size, codes - (many - n)) if codes > many - n else (n + 1) // 2
+            todo += [{**b, c: b[c][i:i + size]} for i in reversed(range(0, n, size))]
         return out
 
     def _part(self, block: dict, times: list, query: list, time_code, ask, what: str) -> list | None:
@@ -463,6 +513,9 @@ class Width:
                 if table in self.new:
                     raise Narrow(f"{table}: a new table, request {i + 2} of {self.new[table]} for all its values did not "
                                  f"come - nothing stored")
+                if table in self.blocks:
+                    raise Narrow(f"{table}: request {i + 2} of {self.blocks[table]} for one period did not come - nothing "
+                                 f"stored, a half period would leave a hole")
                 self.left[table] = f"{len(queries) - i} of {len(queries) + 1} parts"
                 break
             if self.alone(table, got):
