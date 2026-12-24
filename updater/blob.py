@@ -114,6 +114,9 @@ def unreadable_text() -> str:
     return f"{STORE_UNREADABLE_NOTE}: {', '.join(names[:10])}{more} ({_UNREADABLE[names[0]]})".replace(";", ",")
 
 
+_LOOK_BYTES = 1 << 24
+
+
 def is_damage(e: BaseException, path: str) -> bool:
     """Does this error of a read say that the file itself is bad? Not: absent, held by another program, too many open
     files, or (under r2) a fault of the connection. pyarrow's own OSError for bad content has no errno, and neither has the
@@ -124,7 +127,7 @@ def is_damage(e: BaseException, path: str) -> bool:
         return False
     try:
         with open(path, "rb") as f:
-            while f.read(1 << 24):
+            while f.read(_LOOK_BYTES):
                 pass
     except (PermissionError, FileNotFoundError):
         return False

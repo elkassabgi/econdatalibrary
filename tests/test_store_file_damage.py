@@ -87,9 +87,10 @@ def test_a_file_that_another_program_holds_is_not_damaged(store, monkeypatch):
 
 @pytest.mark.skipif(os.name != "nt", reason="a lock of Windows; elsewhere it does not stop a reader")
 @pytest.mark.parametrize("part", ["all", "footer", "a byte of the data"])
-def test_a_file_with_a_locked_part_is_not_damaged(store, part):
+def test_a_file_with_a_locked_part_is_not_damaged(store, part, monkeypatch):
     """A real lock: pyarrow's error for it has no errno, as its error for bad content."""
     import msvcrt
+    monkeypatch.setattr(blob, "_LOOK_BYTES", 50)               # the lock is not in the first part that is read
     before, size = _bytes(store), os.path.getsize(store)
     at, n = {"all": (0, size), "footer": (size - 8, 8), "a byte of the data": (100, 1)}[part]
     with open(store, "rb+") as f:
