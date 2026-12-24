@@ -80,8 +80,9 @@ def test_the_hours_fit():
 
 
 @pytest.mark.skipif(shutil.which("powershell") is None, reason="needs Windows PowerShell")
-def test_the_runner_from_start_to_end():
+@pytest.mark.parametrize("part", ["1", "2"])
+def test_the_runner_from_start_to_end(part):
     r = subprocess.run(["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File",
-                        os.path.join(ROOT, "tools", "selfhost", "test_nightly_backup.ps1")],
+                        os.path.join(ROOT, "tools", "selfhost", "test_nightly_backup.ps1"), "-Part", part],
                        capture_output=True, text=True, timeout=900)
     assert r.returncode == 0, r.stdout + r.stderr

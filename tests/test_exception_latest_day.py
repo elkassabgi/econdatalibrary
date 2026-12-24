@@ -162,7 +162,8 @@ def test_the_real_file_has_a_day_for_each_source_that_no_pass_takes():
         assert x["latest_days_after_switch"] <= accepted[k], k
     watched = {sid for sid, _uid in rw.PHASE1_UNITS}
     assert {k for k, x in s["exceptions"].items() if "days_after_new_release" in x} <= watched, "only what a program asks"
-    assert [k for k, x in s["exceptions"].items() if "waits_for_release" in x] == ["unctad_biotrademerch"]
+    waiting = [x for x in s["exceptions"].values() if "waits_for_release" in x]
+    assert {k for k, x in s["exceptions"].items() if "waits_for_release" in x} == watched and waiting.count(waiting[0]) == 3, "one rule"
 
 
 @pytest.mark.parametrize("key, value", [("reason", None), ("reason", " "), ("reason", 5), ("who", ""), ("date", "soon"),

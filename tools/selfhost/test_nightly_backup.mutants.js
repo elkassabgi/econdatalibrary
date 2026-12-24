@@ -3,7 +3,7 @@
 const fs = require('fs'), path = require('path'), { spawn } = require('child_process');
 const [dir, first, last] = process.argv.slice(2);
 const src = fs.readFileSync(path.join(__dirname, 'run_nightly_backup.ps1'), 'utf8').replace(/\r\n/g, '\n');
-const M = [
+const M = [                                       // name, text, planted text, the part of the test that sees it (1 when absent)
   ['before T0 it runs', 'if (-not $cut) { exit 0 }', ''],
   ['no first hour', "if ($now -lt (Get-PassClock -Day $night -Clock $cfg.backup.first_start -Zone $zone)) { $night = Add-PassDays $night -1 }", ''],
   ['no last hour', 'if ($now -ge $lastStart) { exit 0 }', ''],
@@ -25,23 +25,32 @@ const M = [
   ['the gate cannot see the backup', '[IO.File]::WriteAllText($runFile, ', '$null = @('],
   ['the wait ends the night', "'gate_runs', 'folder_not_set'", "'folder_not_set'"],
   ['a lock file alone is enough', '$fs.Lock(0, 1); $fs.Unlock(0, 1)', "throw 'x'"],
-  ['two at one time', '[IO.FileShare]::None)', '[IO.FileShare]::ReadWrite)'],
-  ['a line of another kind counts', "$j.kind -eq 'nightly' -and ", ''],
-  ['the line of last night counts', '-and $at -ge $SinceUtc', ''],
-  ['a set made by hand is made again', 'if ($null -ne $line) {', 'if ($false) {'],
-  ['the tool is not ended at 02:00', '($hardEnd - (Get-Now)).TotalMilliseconds', '($hardEnd - (Get-Now)).TotalMilliseconds + 60000'],
+  ['two at one time', '[IO.FileShare]::None)', '[IO.FileShare]::ReadWrite)', 2],
+  ['a line of another kind counts', "$j.kind -eq 'nightly' -and ", '', 2],
+  ['the line of last night counts', '-and $at -ge $SinceUtc', '', 2],
+  ['a set made by hand is made again', 'if ($null -ne $line) {', 'if ($false) {', 2],
+  ['the tool is not ended at 02:00', '($hardEnd - (Get-Now)).TotalMilliseconds', '($hardEnd - (Get-Now)).TotalMilliseconds + 60000', 2],
   ['a refusal is a failure', "{ $result = 'REFUSED'; $reason = 'tool_refused' }", '{ }'],
   ['a failure moves the last good set', "if ($result -eq 'OK' -or", "if ($true -or"],
   ['the folder is not handed over', '$env:ECON_BACKUP_ROOT = $Folder', ''],
   ['another kind', "'--kind', 'nightly'", "'--kind', 'pinned'"],
-  ['STOP is not read', "if (Test-Path (Join-Path $logs 'nightly_backup.STOP')) { exit 0 }", ''],
+  ['the lasting line always says no', "elseif ($beside) { 'yes' } else { 'no' })\n    Save-Record", "else { 'no' })\n    Save-Record"],
+  ['a cut run says no', "-Reason $reason -Line $line -Beside $(if ($beside) { 'yes' } else { 'no' })", "-Reason $reason -Line $line -Beside 'no'", 2],
+  ['a run by hand says no', "if ($ByHand) { 'unknown' } elseif", 'if', 2],
+  ['the lasting file is written new', '[IO.FileMode]::OpenOrCreate, [IO.FileAccess]::ReadWrite, [IO.FileShare]::Read)', '[IO.FileMode]::Create, [IO.FileAccess]::ReadWrite, [IO.FileShare]::Read)'],
+  ['a torn line spoils the next', '$torn = ($fs.ReadByte() -ne 10)', '$torn = $false', 2],
+  ['a cut run takes a later set', '-and $at -lt $BeforeUtc', '', 2],
+  ['a start time that cannot be read stops the runner', 'if ($null -ne $from) { $line =', 'if ($true) { $line =', 2],
+  ['no line at 02:00', "Add-RunLine -Night $night -Started $startedText", "function Skip-Line { }; Skip-Line -Night $night -Started $startedText", 2],
+  ['a held file is silent', 'Add-Content -LiteralPath $outFile -Encoding ascii -Value ("ATTENTION: night $Night, the line', '$null = ("ATTENTION: night $Night, the line', 2],
+  ['STOP is not read', "if (Test-Path (Join-Path $logs 'nightly_backup.STOP')) { exit 0 }", '', 2],
 ];
-const run = ([name, a, b], i) => new Promise(done => {
+const run = ([name, a, b, part = 1], i) => new Promise(done => {
   if (src.split(a).length !== 2) { console.log('ANCHOR', name); return done('ANCHOR'); }
   const f = path.join(dir, `nightly_mutant_${i}.ps1`);
   fs.writeFileSync(f, src.replace(a, () => b));
   let out = '';
-  const p = spawn('powershell', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', path.join(__dirname, 'test_nightly_backup.ps1'), '-Runner', f, '-FirstOnly']);
+  const p = spawn('powershell', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', path.join(__dirname, 'test_nightly_backup.ps1'), '-Runner', f, '-FirstOnly', '-Part', String(part)]);
   p.stdout.on('data', d => { out += d; });
   p.on('close', c => { fs.unlinkSync(f); const w = out.split(/\r?\n/).find(l => l.startsWith('WRONG')); const r = `${c && w ? 'caught' : 'MISSED'} | ${name} | ${(w || '').slice(0, 110)}`; console.log(r); done(r); });
 });

@@ -34,6 +34,12 @@
     busy, gate_runs, folder_not_set and cut do not end the night: until last_start a later tick tries again.
     updater/backup_state.py reads it for the daily mail. No text of the tool and no name of a folder is in it.
 
+    LASTING LINES: nightly_runs.jsonl in the folder of the sets, beside the tool's own backup_log.jsonl. One line for each run of
+    the tool that ended: set (its name, or null = no set is known), night, started, ended, result, reason, beside_gate (yes, no,
+    unknown = made by hand). Lines are only added. The record above holds one night only; before a restore a person looks HERE:
+    in a set with beside_gate yes the record of the value check can be of two runs. A set that no line names, or one with
+    unknown, is not known to be free of that. A set can have two lines (a cut run is seen twice): one yes is enough.
+
     THE FOLDER of the sets is private: ECON_BACKUP_ROOT of the USER environment (the guard loop can be older than the setting).
     It is handed to the tool and never written here. The tool's own words go to logs\nightly_backup.out.log, on this computer only.
 
@@ -101,6 +107,26 @@ function Save-Record {
     [IO.File]::WriteAllText($tmp, (ConvertTo-Json $r), (New-Object System.Text.ASCIIEncoding))
     if (Test-Path $recFile) { [IO.File]::Replace($tmp, $recFile, [NullString]::Value) } else { [IO.File]::Move($tmp, $recFile) }
 }
+function Add-RunLine {
+    # written BEFORE the record: a cut between the two gives a second line, never a missing one. An error does not spoil the
+    # record of the backup; it is said in the log, and the set then has no line, which counts as "not known".
+    param([string] $Night, $Started, $Ended, $Result, $Reason, $Line, [string] $Beside)
+    try {
+        $set = $null
+        if ($null -ne $Line -and $Line.result -ceq 'OK' -and [string]$Line.set -cmatch '^set-\d{8}T\d{6}Z-nightly$') { $set = [string]$Line.set }
+        $j = ConvertTo-Json -Compress ([ordered]@{ set = $set; night = $Night; started = $Started; ended = $Ended; result = $Result; reason = $Reason; beside_gate = $Beside })
+        $fs = [IO.File]::Open((Join-Path $Folder 'nightly_runs.jsonl'), [IO.FileMode]::OpenOrCreate, [IO.FileAccess]::ReadWrite, [IO.FileShare]::Read)
+        try {
+            $torn = $false                                              # a line that a cut left half written is closed first
+            if ($fs.Length -gt 0) { $null = $fs.Seek(-1, [IO.SeekOrigin]::End); $torn = ($fs.ReadByte() -ne 10) }
+            $null = $fs.Seek(0, [IO.SeekOrigin]::End)
+            $b = [Text.Encoding]::ASCII.GetBytes($(if ($torn) { "`n" } else { '' }) + $j + "`n")
+            $fs.Write($b, 0, $b.Length); $fs.Flush($true)
+        } finally { $fs.Dispose() }
+    } catch {
+        Add-Content -LiteralPath $outFile -Encoding ascii -Value ("ATTENTION: night $Night, the line of this run is not in nightly_runs.jsonl (" + $_.Exception.GetType().Name + "). beside_gate was: $Beside")
+    }
+}
 function Get-Text { param($Time) $t = ConvertTo-PassUtc $Time; if ($null -eq $t) { return $null }; return ConvertFrom-PassUtc $t }
 
 function Test-OwnerAlive {
@@ -151,13 +177,13 @@ function Test-ByteLocked {
     } catch { return $true }
 }
 function Get-NightLine {
-    # the tool's newest line of kind nightly that began at $SinceUtc or later, or $null
-    param([string] $Folder, [DateTime] $SinceUtc)
+    # the tool's newest line of kind nightly that began at $SinceUtc or later (and before $BeforeUtc), or $null
+    param([string] $Folder, [DateTime] $SinceUtc, [DateTime] $BeforeUtc = [DateTime]::MaxValue)
     try { $lines = @(Get-Content -LiteralPath (Join-Path $Folder 'backup_log.jsonl') -Tail 50 -ErrorAction Stop) } catch { return $null }
     for ($i = $lines.Count - 1; $i -ge 0; $i--) {
         try { $j = $lines[$i] | ConvertFrom-Json } catch { continue }
         $at = ConvertTo-PassUtc $j.utc
-        if ($j.kind -eq 'nightly' -and $j.live -eq $true -and $null -ne $at -and $at -ge $SinceUtc) { return $j }
+        if ($j.kind -eq 'nightly' -and $j.live -eq $true -and $null -ne $at -and $at -ge $SinceUtc -and $at -lt $BeforeUtc) { return $j }
     }
     return $null
 }
@@ -174,6 +200,8 @@ function Save-End {
     if ($ByHand) { $reason = 'by_hand' }
     $seconds = $null; $bytes = $null
     if ($null -ne $Line -and $Line.result -ceq 'OK') { $seconds = $Line.seconds; $bytes = $Line.bytes }
+    Add-RunLine -Night $Night -Started $Started -Ended (ConvertFrom-PassUtc $Ended) -Result $result -Reason $reason -Line $Line `
+                -Beside $(if ($ByHand) { 'unknown' } elseif ($beside) { 'yes' } else { 'no' })
     Save-Record -Night $Night -Started $Started -Ended (ConvertFrom-PassUtc $Ended) -Exit $Exit -Result $result -LastGood $good `
                 -Seconds $seconds -Bytes $bytes -Reason $reason
 }
@@ -182,6 +210,8 @@ try {
     $rec = Read-Record
     $good = $null
     if ($null -ne $rec) { $good = Get-Text $rec.last_good_utc; $beside = ($rec.beside_gate -eq $true) }     # of the run in the record
+
+    if (-not $Folder) { $Folder = [Environment]::GetEnvironmentVariable('ECON_BACKUP_ROOT', 'User') }
 
     # a run whose script is gone (it held the lock that is mine now)
     if ($null -ne $rec -and $null -ne $rec.started -and $null -eq $rec.ended) {
@@ -192,10 +222,14 @@ try {
             $ErrorActionPreference = 'Continue'
             & taskkill.exe /T /F /PID $id 2>&1 | Out-Null
             $ErrorActionPreference = 'Stop'
-            Save-Record -Night $rec.night -Started (Get-Text $rec.started) -Ended (ConvertFrom-PassUtc $now) -Result 'ENDED' -LastGood $good -Reason 'time_limit'
-        } else {
-            Save-Record -Night $rec.night -Started (Get-Text $rec.started) -Ended (ConvertFrom-PassUtc $now) -Result 'ENDED' -LastGood $good -Reason 'cut'
-        }
+            $reason = 'time_limit'
+        } else { $reason = 'cut' }
+        # its set can be complete: the tool's line that began with this run (a later one can be a run by hand)
+        $from = ConvertTo-PassUtc $rec.started
+        $line = $null
+        if ($null -ne $from) { $line = Get-NightLine -Folder $Folder -SinceUtc $from.AddSeconds(-1) -BeforeUtc $from.AddMinutes(10) }
+        Add-RunLine -Night $rec.night -Started (Get-Text $rec.started) -Ended (ConvertFrom-PassUtc $now) -Result 'ENDED' -Reason $reason -Line $line -Beside $(if ($beside) { 'yes' } else { 'no' })
+        Save-Record -Night $rec.night -Started (Get-Text $rec.started) -Ended (ConvertFrom-PassUtc $now) -Result 'ENDED' -LastGood $good -Reason $reason
         $rec = Read-Record
     }
 
@@ -204,7 +238,6 @@ try {
     $open = @('busy', 'gate_runs', 'folder_not_set', 'cut')
     if ($null -ne $rec -and $rec.night -ge $night -and $open -notcontains [string]$rec.reason) { exit 0 }
 
-    if (-not $Folder) { $Folder = [Environment]::GetEnvironmentVariable('ECON_BACKUP_ROOT', 'User') }
     if (-not $Folder) {
         Save-Record -Night $night -Ended (ConvertFrom-PassUtc $now) -Result 'REFUSED' -LastGood $good -Reason 'folder_not_set'
         exit 0
@@ -262,6 +295,8 @@ try {
         & taskkill.exe /T /F /PID $p.Id 2>&1 | Out-Null
         $ErrorActionPreference = 'Stop'
         $null = $p.WaitForExit(20000)
+        Add-RunLine -Night $night -Started $startedText -Ended (ConvertFrom-PassUtc (Get-Now)) -Result 'ENDED' -Reason 'time_limit' `
+                    -Line (Get-NightLine -Folder $Folder -SinceUtc $started.AddSeconds(-1)) -Beside $(if ($beside) { 'yes' } else { 'no' })
         Save-Record -Night $night -Started $startedText -Ended (ConvertFrom-PassUtc (Get-Now)) -Result 'ENDED' -LastGood $good -Reason 'time_limit'
     }
     Remove-Item -LiteralPath $pidFile -Force -ErrorAction SilentlyContinue

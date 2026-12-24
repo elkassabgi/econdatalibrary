@@ -1,7 +1,7 @@
 # tools/selfhost/run_nightly_backup.ps1 from start to end, in a folder of its own, against a stand-in for python.exe (a
-# small C# program that plays backup_restore.py). It starts no Python and reads no data. About 2 minutes.
-#   powershell -NoProfile -ExecutionPolicy Bypass -File tools\selfhost\test_nightly_backup.ps1 [-Runner <file>] [-FirstOnly: end at the first wrong one]
-param([string] $Runner = (Join-Path $PSScriptRoot 'run_nightly_backup.ps1'), [switch] $FirstOnly)
+# small C# program that plays backup_restore.py). It starts no Python and reads no data. About 3 minutes; -Part 1 and -Part 2 are its two halves.
+#   powershell -NoProfile -ExecutionPolicy Bypass -File tools\selfhost\test_nightly_backup.ps1 [-Runner <file>] [-FirstOnly: end at the first wrong one] [-Part 1|2]
+param([string] $Runner = (Join-Path $PSScriptRoot 'run_nightly_backup.ps1'), [switch] $FirstOnly, [int] $Part = 0)
 $ErrorActionPreference = 'Stop'
 $script:bad = 0; $script:n = 0
 function Check([string]$what, $got, $want) {
@@ -26,7 +26,7 @@ class Stub {
         int rc = how == "refused" ? 2 : how == "skipped" ? 3 : how == "failed" || how == "notremoved" ? 1 : how == "crash" ? 77 : 0;
         string word = rc == 0 || how == "notremoved" ? "OK" : rc == 3 ? "SKIPPED" : "FAILED";
         if (rc != 2 && rc != 77) File.AppendAllText(Path.Combine(root, "backup_log.jsonl"), "{\"utc\": \"" + Environment.GetEnvironmentVariable("STUB_UTC") +
-            "\", \"kind\": \"nightly\", \"live\": true, \"result\": \"" + word + "\"" + (word == "OK" ? ", \"bytes\": 123, \"seconds\": 4.5" : ", \"why\": \"X:\\\\secret\"") + "}\n");
+            "\", \"kind\": \"nightly\", \"live\": true, \"result\": \"" + word + "\"" + (word == "OK" ? ", \"set\": \"set-" + Environment.GetEnvironmentVariable("STUB_UTC").Replace("-", "").Replace(":", "") + "-nightly\", \"bytes\": 123, \"seconds\": 4.5" : ", \"why\": \"X:\\\\secret\"") + "}\n");
         return rc;
     }
 }
@@ -39,9 +39,9 @@ $swapLock = Join-Path $base 'swap.lock'; $flag = Join-Path $base 'flag'
 $s = [IO.File]::ReadAllText((Join-Path $PSScriptRoot '..\..\configs\desktop_passes.json')) | ConvertFrom-Json
 $s.python = $stub; $s.backup.swap_lock = $swapLock
 [IO.File]::WriteAllText((Join-Path $r 'configs\desktop_passes.json'), (ConvertTo-Json $s -Depth 6))
-$recFile = Join-Path $logs 'nightly_backup.last.json'; $logFile = Join-Path $sets 'backup_log.jsonl'
+$recFile = Join-Path $logs 'nightly_backup.last.json'; $logFile = Join-Path $sets 'backup_log.jsonl'; $runsFile = Join-Path $sets 'nightly_runs.jsonl'; $outLog = Join-Path $logs 'nightly_backup.out.log'
 
-function Clear-All { Remove-Item (Join-Path $logs '*') -Force -ErrorAction SilentlyContinue; Remove-Item $logFile, $calls, $swapLock -Force -ErrorAction SilentlyContinue }
+function Clear-All { Remove-Item (Join-Path $logs '*') -Force -ErrorAction SilentlyContinue; Remove-Item $logFile, $runsFile, $calls, $swapLock -Force -ErrorAction SilentlyContinue }
 function Args-Of([string]$at) {
     return @('-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', (Join-Path $r 'tools\selfhost\run_nightly_backup.ps1'),
              '-IfDue', '-FlagPath', $flag, '-Folder', $sets, '-NowUtc', $at)
@@ -56,11 +56,17 @@ function Tick([string]$at, [string]$how) {
 }
 function Rec { try { return ([IO.File]::ReadAllText($recFile) | ConvertFrom-Json) } catch { return $null } }
 function Say-Rec { $x = Rec; if ($null -eq $x) { return 'none' }; return ('' + $x.night + ' ' + $x.result + ' ' + $x.reason + ' exit=' + $x.exit + ' open=' + ($null -eq $x.ended)) }
+function Runs {
+    # the lasting lines, each as: set night result reason beside
+    if (-not (Test-Path $runsFile)) { return 'none' }
+    return (@([IO.File]::ReadAllLines($runsFile) | ForEach-Object { try { $x = $_ | ConvertFrom-Json; '' + $x.set + ' ' + $x.night + ' ' + $x.result + ' ' + $x.reason + ' ' + $x.beside_gate } catch { 'torn' } }) -join '; ')
+}
 function Starts { if (Test-Path $calls) { return @([IO.File]::ReadAllLines($calls)).Count }; return 0 }
 # winter: 23:30 Chicago of the 28th is 05:30Z of the 29th
 $T2330 = '2026-12-29T05:30:30Z'; $T0050 = '2026-12-29T06:50:00Z'; $T0125 = '2026-12-29T07:25:00Z'
 
 try {
+  if ($Part -ne 2) {
     Clear-All; Tick $T2330 'ok'
     Check 'before T0 nothing'                                ((Say-Rec) + ' ' + (Starts)) 'none 0'
     [IO.File]::WriteAllText($flag, 'x')
@@ -70,6 +76,7 @@ try {
     Check 'after 01:20 nothing'                              ((Say-Rec) + ' ' + (Starts)) 'none 0'
     Tick $T2330 'ok'
     Check 'a normal night'                                   ((Say-Rec) + ' ' + (Starts) + ' [' + $said + ']') '2026-12-28 OK good exit=0 open=False 1 []'
+    Check 'a normal night: its lasting line'                 (Runs) 'set-20261229T053130Z-nightly 2026-12-28 OK good no'
     Check 'the command line and the folder'                  ([IO.File]::ReadAllText($calls).Trim()) 'backup --live --kind nightly --end-by 01:50|True'
     Check 'size, minutes, last good'                         ('' + (Rec).bytes + ' ' + (Rec).seconds + ' ' + ("$((Rec).last_good_utc)" -eq "$((Rec).ended)")) '123 4.5 True'
     Tick $T0050 'ok'
@@ -82,6 +89,7 @@ try {
         Check ('the tool: ' + $c[0])                         (Say-Rec) ('2026-12-28 ' + $c[1] + ' open=False')
         Tick '2026-12-29T07:00:00Z' 'ok'
         Check ('no second try after: ' + $c[0])              (Starts) '1'
+        Check ('one lasting line, with the set or none: ' + $c[0]) ((Runs) -creplace '^set-\d{8}T\d{6}Z-nightly ', 'SET ') ($(if ($c[1] -like '*old_sets_not_removed*') { 'SET ' } else { ' ' }) + '2026-12-28 ' + ($c[1] -creplace ' exit=.*$', '') + ' no')
     }
     Check 'the good set of old_sets_not_removed counts'      ("$((Rec).last_good_utc)" -ne '') 'True'
 
@@ -110,7 +118,7 @@ try {
     Check 'it ended without a line, its lock file stays: start' ((Say-Rec) + ' ' + (Starts)) '2026-12-28 OK good exit=0 open=False 1'
 
     # the value check of the daily gate runs: wait, and from 00:00 on make the backup beside it, loudly
-    Clear-All; $gate = Join-Path $logs 'daily_gate.lock'; $runMark = Join-Path $logs 'nightly_backup.run'; $outLog = Join-Path $logs 'nightly_backup.out.log'
+    Clear-All; $gate = Join-Path $logs 'daily_gate.lock'; $runMark = Join-Path $logs 'nightly_backup.run'
     $alive = '' + $PID + ',' + $me.StartTime.ToUniversalTime().Ticks
     $gateStatus = Join-Path $logs 'daily_gate.last.json'
     function Gate-Says([string]$id, [string]$ended, [string]$parts) { [IO.File]::WriteAllText($gateStatus, '{"day": "2026-12-28", "pid": ' + $id + ', "ended": ' + $ended + ', "parts": [' + $parts + ']}') }
@@ -127,6 +135,7 @@ try {
     Check 'the next night the gate still runs: it waits, the old word is gone' ((Say-Rec) + ' ' + (Rec).beside_gate) '2026-12-29 SKIPPED gate_runs exit= open=False False'
     Remove-Item $gate
     Tick '2026-12-30T05:36:00Z' 'ok'
+    Check 'the lasting line of the night before is still there' (Runs) 'set-20261229T060130Z-nightly 2026-12-28 OK good yes; set-20261230T053700Z-nightly 2026-12-29 OK good no'
     Check 'the gate ended: the next tick starts, nothing loud' ((Say-Rec) + ' ' + (Starts) + ' ' + (Rec).beside_gate) '2026-12-29 OK good exit=0 open=False 2 False'
     # the value check is over and a later part hangs: no wait. What does not prove that it is over: a wait
     foreach ($c in @(@('a later part of the gate hangs: no wait', $PID, 'null', $over, 'OK good exit=0', 1),
@@ -157,12 +166,15 @@ try {
     Check 'the mark while it runs: id and start time'        ('' + ($seen -eq $want) + ' ' + (Test-Path $toolMark)) 'True True'
     $one.WaitForExit()
     Check 'no mark is left'                                  ('' + (Test-Path $runMark) + ' ' + (Test-Path $toolMark) + ' ' + (Say-Rec)) 'False False 2026-12-28 OK good exit=0 open=False'
-
+  }
+  if ($Part -ne 1) {
+    [IO.File]::WriteAllText($flag, 'x')
     # by hand in this night: taken over, not made again; the line of the night before does not count
     Clear-All
-    [IO.File]::WriteAllText($logFile, '{"utc": "2026-12-29T05:05:00+00:00", "kind": "nightly", "live": true, "result": "OK", "bytes": 9, "seconds": 1}' + "`n")
+    [IO.File]::WriteAllText($logFile, '{"utc": "2026-12-29T05:05:00+00:00", "kind": "nightly", "live": true, "result": "OK", "set": "set-20261229T050500Z-nightly", "bytes": 9, "seconds": 1}' + "`n")
     Tick $T2330 'ok'
     Check 'made by hand at 23:05: no second one'             ((Say-Rec) + ' ' + (Starts) + ' ' + (Rec).bytes) '2026-12-28 OK by_hand exit=0 open=False 0 9'
+    Check 'made by hand: beside the gate is not known'       (Runs) 'set-20261229T050500Z-nightly 2026-12-28 OK by_hand unknown'
     Clear-All
     [IO.File]::WriteAllText($logFile, '{"utc": "2026-12-28T05:40:00+00:00", "kind": "nightly", "live": true, "result": "OK"}' + "`n" + '{"utc": "2026-12-29T05:31:00+00:00", "kind": "pinned", "live": true, "result": "OK"}' + "`n")
     Tick $T0050 'ok'
@@ -176,6 +188,24 @@ try {
         Tick $c[0] 'ok'
         Check ('cut, next look at ' + $c[0])                 ((Say-Rec) + ' ' + (Starts)) ('2026-12-28 ' + $c[1] + ' open=False ' + $c[2])
     }
+    # cut after the tool had ended, beside the gate, looked at when no time is left: the set gets its line, not the later set by hand
+    Clear-All
+    [IO.File]::WriteAllText($recFile, '{"night": "2026-12-28", "started": "2026-12-29T06:01:00Z", "ended": null, "exit": null, "result": null, "last_good_utc": null, "reason": null, "beside_gate": true}')
+    [IO.File]::WriteAllText((Join-Path $logs 'nightly_backup.pid'), ('' + $PID + ',1'))
+    [IO.File]::WriteAllText($logFile, (@('2026-12-29T06:01:02', '2026-12-29T06:40:00' | ForEach-Object { '{"utc": "' + $_ + '+00:00", "kind": "nightly", "live": true, "result": "OK", "set": "set-' + ($_ -replace '[-:]', '') + 'Z-nightly"}' + "`n" }) -join ''))
+    [IO.File]::WriteAllText($runsFile, '{"set": "se')
+    Tick $T0125 'ok'
+    Check 'cut beside the gate: the line, after a torn one'  (Runs) 'torn; set-20261229T060102Z-nightly 2026-12-28 ENDED cut yes'
+    # a start time that cannot be read: the runner goes on, and makes the backup
+    Clear-All
+    [IO.File]::WriteAllText($recFile, '{"night": "2026-12-28", "started": "soon", "ended": null, "last_good_utc": null, "reason": null}')
+    Tick $T0050 'ok'
+    Check 'a start time that cannot be read: it goes on'     ((Say-Rec) + ' ' + (Starts)) '2026-12-28 OK good exit=0 open=False 1'
+    # the lasting file is held: the backup and its record are good, and the log says it
+    Clear-All; $held = [IO.File]::Open($runsFile, [IO.FileMode]::Create, [IO.FileAccess]::ReadWrite, [IO.FileShare]::None)
+    try { Tick $T2330 'ok' } finally { $held.Dispose() }
+    Check 'the lasting file is held: said, the record is good' ((Say-Rec) + ' ' + @([IO.File]::ReadAllLines($outLog) | Where-Object { $_ -like 'ATTENTION*not in nightly_runs.jsonl*was: no' }).Count) '2026-12-28 OK good exit=0 open=False 1'
+
     # two starts at the same minute: one run
     Clear-All; $env:STUB_HOW = 'slow'; $env:STUB_UTC = $T2330
     $two = @(1..2 | ForEach-Object { Start-Process powershell -ArgumentList (Args-Of $T2330) -PassThru -WindowStyle Hidden })
@@ -190,6 +220,7 @@ try {
     $left = @(Get-Process python -ErrorAction SilentlyContinue | Where-Object { $_.Path -eq $stub }).Count
     $late = ((ConvertTo-PassUtc (Rec).ended) - (ConvertTo-PassUtc '2026-12-29T08:00:00Z')).TotalSeconds
     Check 'ended from outside at 02:00, no process is left'  ((Say-Rec) + ' ' + $left + ' ' + ($late -ge 0 -and $late -lt 45)) '2026-12-28 ENDED time_limit exit= open=False 0 True'
+    Check 'ended at 02:00: a line without a set'             (Runs) ' 2026-12-28 ENDED time_limit no'
 
     # a stop by a person
     Clear-All; [IO.File]::WriteAllText((Join-Path $logs 'nightly_backup.STOP'), 'x')
@@ -200,6 +231,7 @@ try {
     Check 'summer: 23:25 is too early'                       (Starts) '0'
     Tick '2027-07-02T04:31:00Z' 'ok'
     Check 'summer: 23:31 is the night of the 1st'            ((Rec).night + ' ' + (Starts)) '2027-07-01 1'
+  }
 } finally {
     Get-Process python -ErrorAction SilentlyContinue | Where-Object { $_.Path -eq $stub } | Stop-Process -Force
     Start-Sleep -Milliseconds 300
