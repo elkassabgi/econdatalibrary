@@ -170,7 +170,7 @@ def main() -> int:
             sid, two = catalogue_id_for(con, sk)
             legacy += sid != f"{SOURCE}:{sk}"
             both += two
-            rows.append((sid, SOURCE, title, freq, None, geo, "Climate",
+            rows.append((sid, SOURCE, title, freq, E.unit_for(element), geo, "Climate",
                          LICENSE_ID, start, end, meta))
             if len(samples) < 4:
                 samples.append((sid, title, geo, start, end, lat, lon, elev))
