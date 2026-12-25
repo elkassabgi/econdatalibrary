@@ -13,7 +13,7 @@ from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta, timezone
 
-from ..notes import REST_NOTE
+from ..notes import ACCEPTED_COUNT_NOTE, LEFT_NOTE, REST_NOTE, STOPPED_NOTE
 
 # A NON-FAILURE tail a fetcher may join onto its result error ("; not hosted note: ..."): tables
 # the publisher lists but serves no data for, named for the reader. health._deferral_only strips it
@@ -29,7 +29,7 @@ MERGE_NOTE = "merge note:"
 # request failed, so it is no failure; the names are in the log of the pass.
 LIST_NOTE = "list note:"
 NON_FAILURE_NOTES = ("csv coverage note:", NOT_HOSTED_NOTE, ROTATION_NOTE, MERGE_NOTE, LIST_NOTE, REST_NOTE,
-                     "probe note:")      # = PROBE_NOTE (defined with the probe stamp, below)
+                     STOPPED_NOTE, LEFT_NOTE, ACCEPTED_COUNT_NOTE, "probe note:")      # = PROBE_NOTE (defined with the probe stamp, below)
 
 # nominal days between upstream updates per cadence (0.9 slack applied in cadence_due)
 CADENCE_DAYS = {
@@ -99,8 +99,37 @@ CLEAN_STATUSES = ("ok", "no_change")
 PROBE_NOTE = "probe note:"
 
 
+# ---- THE RELEASE CHECK: OPT-IN per fetcher (2026-12-23) -------------------------------------------------
+#
+# `cadence: annual` says two things: how often the publisher releases (the public word in /v1/sources) and how
+# often WE look (328.5 days after the last success). The second is wrong for a publisher whose release date moves:
+# WGI released on 2026-09-25 and FAO's Forestry data on 2026-12-21, and both units were next due in mid-2027. A
+# shorter `cadence` is no answer: it downloads the whole file at each due pass and tells users "weekly".
+#
+#   RELEASE_CHECK = True   a fetcher module sets this to have its cheap probe (current_vintage) read about once a
+#                          week while its unit is NOT due (monthly units: every 3 days). A token other than the stored one makes the unit due.
+#
+# WHAT IT CAN AND CANNOT DO. It only ADDS passes. An equal token never replaces the regular annual pass: that pass
+# always downloads, because a stamp is then older than STAMP_MAX_AGE_DAYS (_probe_matches). So a probe that misses a
+# release leaves the unit exactly where it was before, and a probe that moves without a release costs one download, at
+# most one per RELEASE_CHECK_DAYS. That is a weaker grant than STAMP_PROBE, whose equal token cancels a due fetch.
+# Admit only a keyless probe of the SAME file(s) that update() fetches.
+RELEASE_CHECK_DAYS = {"monthly": 3, "quarterly": 7, "annual": 7}      # days between two questions, by cadence
+
+
+def checks_releases(fetcher) -> bool:
+    return getattr(fetcher, "RELEASE_CHECK", False) is True
+
+
 def stamps_probe(fetcher) -> bool:
-    return getattr(fetcher, "STAMP_PROBE", False) is True
+    """May a clean pass store the pre-run probe with its fetch date? Admitted by STAMP_PROBE, or by RELEASE_CHECK
+    (the check needs a stored token to compare with)."""
+    return getattr(fetcher, "STAMP_PROBE", False) is True or checks_releases(fetcher)
+
+
+def stamped(tok) -> str:
+    """The stored form of a release token taken by a fetch of today."""
+    return f"{tok}{STAMP_SEP}{_today().isoformat()}"
 
 
 def release_token(cur):
@@ -216,6 +245,14 @@ class Result:
     # It is not upstream_vintage: a partial does not advance that, although its bookings are in the state.
     # None (default) = nothing is written.
     build_receipt: str | None = None
+    # THE OUTCOME OF A FETCHER'S OWN CSV BATCH (usda, updater/usda_csv_batch.py): {"written": ids whose stored CSV is
+    # the live store's, "owed": {id: why} for every other table}. run_once books it per id in
+    # csv_retry_queue (orchestrate._settle_csv_batch). None (default) = the fetcher renders no CSV itself.
+    csv_batch: dict | None = None
+    # STORED NUMBERS THAT A MERGE MADE EMPTY because the publisher now prints a mark there: [{"group", "noted_utc", "cells"
+    # (other than 0), "zeros", "covered", "allowed_by", "sample"}]. run_once writes them to state.db's values_withdrawn (one row for each group and
+    # time, so a repeated entry is one row); health and the daily mail show them. None (default) = nothing to say.
+    withdrawn_numbers: list | None = None
     # A UNIT'S OWN TURN END (2026-11-24, phase B review B1 of the istat window_stop PRs). The epoch time at which
     # the FETCHER's own per-turn cap ends this turn (istat's AQUEDUCT_ISTAT_TURN_MAX_MIN), set only when that is
     # earlier than the run ceiling. run_once bounds this unit's whole CSV phase by it exactly as by the run ceiling
@@ -224,7 +261,21 @@ class Result:
     turn_end_ts: float | None = None
 
 
-def cadence_due(cadence: str, last_success_utc: str | None, now: datetime | None = None) -> bool:
+# A DAILY UNIT IS READ IN EVERY DAILY RUN, ALSO WHEN THE RUNS ARE LESS THAN 21.6 h APART. The daily run belongs to the
+# 06:00Z slot (updater-daily.yml), but GitHub started it at 13:38Z on 2026-12-22 and at 13:16Z on 12-23. When the next one
+# starts at 06:01Z again, only about 17 h have passed since the last success: by 0.9 x 24 h alone every daily unit was "not
+# due" and lost a day. So a success of an EARLIER SLOT DAY (06:00Z to 06:00Z) that is at least 12 h old makes it due too.
+# This only adds passes: two successes of a daily unit stay at least 12 h apart, and inside one slot day at least 21.6 h,
+# as before. The clocks of a partial or failed pass do not use it. Nor does a unit with `slot_day: false` in the registry.
+SLOT_DAY_START_HOUR = 6          # = the cron of updater-daily.yml; tests/test_daily_slot_day.py compares them
+DAILY_MIN_AGE = timedelta(hours=12)
+
+
+def _slot_day(t: datetime):
+    return (t.astimezone(timezone.utc) - timedelta(hours=SLOT_DAY_START_HOUR)).date()
+
+
+def cadence_due(cadence: str, last_success_utc: str | None, now: datetime | None = None, slot_day: bool = True) -> bool:
     if not last_success_utc:
         return True
     now = now or datetime.now(timezone.utc)
@@ -233,7 +284,9 @@ def cadence_due(cadence: str, last_success_utc: str | None, now: datetime | None
     except Exception:
         return True
     days = CADENCE_DAYS.get(cadence, 7)
-    return (now - last).total_seconds() >= days * 86400 * 0.9
+    if (now - last).total_seconds() >= days * 86400 * 0.9:
+        return True
+    return slot_day and cadence == "daily" and now - last >= DAILY_MIN_AGE and _slot_day(last) < _slot_day(now)
 
 
 def _due_after(days: float, stamp: str | None, now: datetime | None = None) -> bool:
@@ -324,6 +377,13 @@ def clock_recheck_due(last_success_utc, last_attempt_utc, newest_obs, data_days,
 class Strategy(ABC):
     name: str = "base"
 
+    def __init_subclass__(cls, **kw):
+        """Every strategy's run() ends in the merge guard: a refused write is never a clean unit (merge_guard.guarded)."""
+        super().__init_subclass__(**kw)
+        if "run" in cls.__dict__:
+            from ..merge_guard import guarded                        # noqa: PLC0415
+            cls.run = guarded(cls.__dict__["run"])
+
     def is_due(self, unit: Unit, unit_state: dict | None, now: datetime | None = None) -> bool:
         """Has enough time elapsed to bother checking this unit again?
 
@@ -365,7 +425,7 @@ class Strategy(ABC):
         st = unit_state or {}
         ls = st.get("last_success_utc")
         if ls:
-            return cadence_due(unit.cadence, ls, now)
+            return cadence_due(unit.cadence, ls, now, slot_day=(unit.config or {}).get("slot_day") is not False)
         if st.get("status") == "partial" and st.get("last_attempt_utc"):
             # CAPPED AT PARTIAL_RETRY_DAYS, not the full cadence. A partial can be caused by
             # PERMANENT sub-unit failures (upstream retired a table -> re-running sooner
@@ -402,6 +462,26 @@ class Strategy(ABC):
             return (_today() - fetched).days < max_age
         return cur == stored
 
+    def release_check(self, unit: Unit, unit_state: dict | None, now: datetime | None = None) -> tuple:
+        """(verdict, text) for a unit that is_due has called not due. Verdicts: "off" (not admitted, a cadence without
+        an entry in RELEASE_CHECK_DAYS, never succeeded, or looked at less than that number of days ago), "unknown" (the probe could not tell), "same", or
+        "moved" (the unit is due). The probe strategies override it; it reads, and writes nothing."""
+        return "off", ""
+
+    def _release_check(self, fetcher, unit: Unit, unit_state: dict | None, now: datetime | None = None) -> tuple:
+        us = unit_state or {}
+        if (not checks_releases(fetcher) or unit.cadence not in RELEASE_CHECK_DAYS or not us.get("last_success_utc")
+                or not _due_after(RELEASE_CHECK_DAYS[unit.cadence],
+                                  us.get("last_attempt_utc") or us["last_success_utc"], now)):
+            return "off", ""
+        tok = release_token(fetcher.current_vintage(unit))
+        if tok is None:
+            return "unknown", "the probe gave no release token"
+        stored = stamp_token(us.get("upstream_vintage"))
+        if tok == stored:
+            return "same", f"the publisher's release is the stored one ({str(tok)[:80]})"
+        return "moved", f"the publisher's release is {str(tok)[:80]}, stored: {str(stored)[:80]}"
+
     def _carry_probe(self, r: Result, fetcher=None) -> Result:
         """Hand the PRE-RUN probe (self._cur, read by detect_change before the pull) to the orchestrator.
 
@@ -421,7 +501,7 @@ class Strategy(ABC):
             if r.new_vintage in (None, DATE_TAIL):
                 tok = release_token(cur)
                 if tok is not None:
-                    r.new_vintage = f"{tok}{STAMP_SEP}{_today().isoformat()}"
+                    r.new_vintage = stamped(tok)
             return r
         if r.new_vintage is None and cur:
             r.new_vintage = cur

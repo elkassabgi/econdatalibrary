@@ -16,8 +16,8 @@ const { handleSources } = await import("../src/sources.ts");
 const { handleBundle } = await import("../src/bundle.ts");
 
 const read = (p: string) => readFileSync(new URL(`../../../catalog/${p}`, import.meta.url), "utf8").replace(/\r/g, "");
-// A notice with a scope of ids is about some series, not about the source: seriesNotices.test.ts has those.
-const whole = (o: any) => Object.fromEntries(Object.entries(o).filter(([, e]) => ![e].flat().some((n: any) => n.scope)));
+// Only the notice for the whole source; a notice with a scope is about some series: seriesNotices.test.ts has those, and the last test here those of bea.
+const whole = (o: any) => Object.fromEntries(Object.entries(o).flatMap(([s, e]) => [e].flat().filter((n: any) => !n.scope).map((n: any) => [s, n])));
 const FILE: Record<string, any> = whole(JSON.parse(read("source_notices.json")));
 const MIXED = beaMixedWarning("bea:70:21227")!;
 
@@ -139,4 +139,25 @@ test("a bundle names its own BEA series that mix tables; the source says only th
     series_warnings: [{ series: 1, warning: MIXED, series_ids: ["bea:70:21227"] }] });
   assert.equal(seriesWarning("bea:70:21227").data_warning_scope, "series");
   assert.equal("data_warning_scope" in seriesWarning("bea:114:00000"), false);
+});
+
+test("four other BEA data sets: a series whose name stands for more than one thing says which, its neighbour does not", () => {
+  const all = [JSON.parse(read("source_notices.json")).bea].flat();
+  const part = all.filter((n: any) => n.scope);
+  assert.deepEqual(part.map((n: any) => n.series), [4097, 5433, 4400, 444]);
+  assert.ok(FILE.bea && all.length === part.length + 1, "the warning for the whole source stays");
+  const titled = (id: string) => part.filter((n: any) => (dataWarning(id) ?? "").includes(n.title)).map((n: any) => part.indexOf(n));
+  for (const [id, want] of [["bea:BalGds:China", 0], ["bea:21|21", 1], ["bea:HS|721", 1], ["bea:22:100:0000", 2], ["bea:22:259:3110", 2], ["bea:T6:11:A", 3], ["bea:T30:FIRE:A", 3]] as const) {
+    assert.deepEqual(titled(id), [want], id);
+    assert.ok(dataWarning(id)!.startsWith(`${FILE.bea.title} `), id);
+    assert.equal(seriesWarning(id).data_warning_scope, "series", id);
+  }
+  // T60 and T1 are other tables; a NIPA name begins with T6 but has no colon there; the regional series have their own warning
+  for (const id of ["bea:T60:11:A", "bea:T1:11:A", "bea:T1:11:Q", "bea:NIPA:T60200:1", "bea:70:21227", "bea:21|21x", "bea:BalGds:china"]) assert.deepEqual(titled(id), [], id);
+  const html = read("site/bea.html"), h = (s: string) => s.replaceAll('"', "&quot;").replaceAll("'", "&#x27;");
+  for (const n of part) {
+    const says = `<b>${h(n.title)}</b> ${h(n.text)} <b>${h(n.action)}</b> This warning is for ${n.series.toLocaleString("en-US")} series of this source.`;
+    assert.equal(html.split(says).length, 2, n.title);
+  }
+  assert.equal(html.split('role="alert"').length, 6);
 });

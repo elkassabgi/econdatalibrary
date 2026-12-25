@@ -49,6 +49,7 @@ export async function handleGuardHeartbeat(env: Env): Promise<Response> {
   const alive = Array.isArray(beat.jobs_alive) ? beat.jobs_alive.length : null;
   const tracked = Array.isArray(beat.tracked) ? beat.tracked.length : null;
   const emp = (beat.emptiness && typeof beat.emptiness === "object") ? beat.emptiness as Record<string, unknown> : {};
+  const stops = beat.crawler_stops as { stopped?: unknown } | null | undefined;
   return json({
     utc: typeof beat.utc === "string" ? beat.utc : null,
     table_ok: beat.table_ok !== false,
@@ -62,5 +63,15 @@ export async function handleGuardHeartbeat(env: Env): Promise<Response> {
     // the same shape for the statcan lane (T0 item B3): true = the post-T0 lane is healthy (or it is before T0),
     // false = it is not, null = the publisher is older than B3 (tools/guard_heartbeat.py statcan_lane_problem)
     statcan_lane_ok: "statcan_lane_problem" in beat ? beat.statcan_lane_problem === null : null,
+    // false = a crawler ends at each start, or its logs could not be read; null = an older publisher (crawler_stops)
+    crawlers_ok: stops === undefined ? null : Array.isArray(stops?.stopped) && stops.stopped.length === 0,
+    // the same shape for the workstation's updater pass (T0 item B36, tools/guard_heartbeat.py desktop_pass_problem)
+    desktop_pass_ok: "desktop_pass_problem" in beat ? beat.desktop_pass_problem === null : null,
+    // the same shape for the daily report mail and its checks (T0 item B39, daily_gate_problem), and apart from it the
+    // health gate's own red (health_gate_problem): the watch fails on the first and only prints the second
+    daily_gate_ok: "daily_gate_problem" in beat ? beat.daily_gate_problem === null : null,
+    health_gate_ok: "health_gate_problem" in beat ? beat.health_gate_problem === null : null,
+    // the same shape for the copy of the catalogue that users see (T0 item B42, catalogue_swap_problem)
+    catalogue_swap_ok: "catalogue_swap_problem" in beat ? beat.catalogue_swap_problem === null : null,
   }, 200, noStore);
 }

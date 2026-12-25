@@ -150,6 +150,19 @@ def rig(tmp_path, monkeypatch):
     r.state.close()
 
 
+@pytest.fixture
+def clock(monkeypatch):
+    """A clock that only a planted sleep moves: a full computer cannot spend the drain's few seconds."""
+    now = [time.time()]
+    start = now[0]
+    fake = types.SimpleNamespace(**vars(time))
+    fake.time = lambda: now[0]
+    fake.monotonic = lambda: now[0] - start
+    fake.sleep = lambda seconds: now.__setitem__(0, now[0] + seconds)
+    for module in (orchestrate, derive, sys.modules[__name__]):
+        monkeypatch.setattr(module, "time", fake)
+
+
 def _ids(n, source=SRC):
     return [f"{source}:S{i:03d}" for i in range(n)]
 
@@ -427,7 +440,7 @@ def test_the_drain_stops_at_remainder_minus_margin_below_the_cap_and_at_the_cap_
     assert want - 0.1 < orchestrate._leftover_drain_min() <= want
 
 
-def test_sources_drain_oldest_enqueued_first_under_one_pass_budget(rig, monkeypatch, capsys):
+def test_sources_drain_oldest_enqueued_first_under_one_pass_budget(rig, clock, monkeypatch, capsys):
     # the pass budget is fixed here, not taken from a tight run ceiling: the unit loop before it (registry load,
     # probe) takes seconds on a loaded machine and would eat a ceiling sized to the second
     monkeypatch.setattr(orchestrate, "_leftover_drain_min", lambda: 0.2)   # 12 s of leftover time in all
@@ -445,7 +458,7 @@ def test_sources_drain_oldest_enqueued_first_under_one_pass_budget(rig, monkeypa
     assert len(rig.queue(SRC)) > 0
 
 
-def test_a_source_the_pass_budget_did_not_reach_is_named(rig, monkeypatch, capsys):
+def test_a_source_the_pass_budget_did_not_reach_is_named(rig, clock, monkeypatch, capsys):
     monkeypatch.setattr(orchestrate, "_leftover_drain_min", lambda: 0.2)
     monkeypatch.setattr(orchestrate, "_DRAIN_FLOOR_MIN", 0.05)
     rig.slow = 0.1
@@ -577,7 +590,7 @@ def test_a_tried_refailure_counts_and_keeps_its_age(rig):
     assert rig.queue()[ids[1]]["attempts"] == q0[ids[1]]["attempts"] + 2
 
 
-def test_ids_the_derive_budget_never_reached_keep_their_counter(rig, monkeypatch):
+def test_ids_the_derive_budget_never_reached_keep_their_counter(rig, clock, monkeypatch):
     monkeypatch.setattr(orchestrate, "_leftover_drain_min", lambda: 0.03)  # ~1.8 s of drain
     monkeypatch.setattr(orchestrate, "_DRAIN_FLOOR_MIN", 0.01)
     rig.slow = 0.2
@@ -616,6 +629,22 @@ def test_a_served_by_lane_source_does_not_drain(rig):
     rig.seed("statcan", ids)
     rig.run(sources=("statcan",))
     assert rig.derived == [] and set(rig.queue("statcan")) == set(ids)
+
+
+def test_a_batch_served_source_is_never_drained_per_id(rig, capsys):
+    """usda's CSVs are one batch (updater/usda_csv_batch.py): neither drain may take its ids (PR #346, R2299)."""
+    ids = _ids(2, "usda")
+    rig.seed("usda", ids)
+    q0 = rig.queue("usda")
+
+    class Unit:
+        source_id = key = "usda"
+    s = orchestrate._drain_csv_retry_queue(Unit(), None, rig.state)
+    assert (s["queued"], s["attempted"], s["cleared"], s["still_queued"]) == (2, 0, 0, 2)
+    assert "none attempted" in capsys.readouterr().out
+    assert orchestrate._drain_leftover_retries({"usda": [Unit()]}, None, rig.state) == []
+    assert "never drained here: usda" in capsys.readouterr().out
+    assert rig.derived == [] and rig.queue("usda") == q0
 
 
 def test_a_cloud_runner_does_not_drain(rig, monkeypatch, capsys):
@@ -774,7 +803,7 @@ def test_an_unknown_multipart_layout_is_held_back_without_reading_the_object(r2r
     assert "HOLDS BACK" in capsys.readouterr().out
 
 
-def test_the_mirror_check_is_charged_to_the_drain_time(r2rig, monkeypatch, capsys):
+def test_the_mirror_check_is_charged_to_the_drain_time(r2rig, clock, monkeypatch, capsys):
     """AR-413 F2: the derive budget is what is left AFTER the check, and the check stops at the drain's end."""
     f, md5, holder = r2rig.r2
     holder["s3"] = _S3(md5, f.stat().st_size, head_s=1.0)
@@ -886,9 +915,10 @@ def _module_ast():
 
 
 def test_every_call_of_the_drain_in_the_module_and_its_gates():
-    """_drain_csv_retry_queue is called from exactly two functions: run_once (once, under `not _csv_fence_tripped`,
-    inside the CSV gate) and _leftover_turn (once, after the lease claim; _drain_leftover_retries runs each turn
-    through it).
+    """_drain_csv_retry_queue is called from exactly three functions: run_once (once, under `not _csv_fence_tripped`,
+    inside the CSV gate), _leftover_turn (once, after the lease claim; _drain_leftover_retries runs each turn
+    through it) and _pay_dead_pass (once, with `skip`; called once, on a cloud runner, after the record of a turn that
+    stored nothing and before the unit's lease is given back).
     _drain_leftover_retries is called once, from run_once, under `not dry`, after the unit loop."""
     import ast
     tree = _module_ast()
@@ -898,13 +928,24 @@ def test_every_call_of_the_drain_in_the_module_and_its_gates():
             for n in ast.walk(fn):
                 if isinstance(n, ast.Call) and getattr(n.func, "id", None) == "_drain_csv_retry_queue":
                     callers.setdefault(fn.name, []).append(n)
-    assert sorted(callers) == ["_leftover_turn", "run_once"], sorted(callers)
+    assert sorted(callers) == ["_leftover_turn", "_pay_dead_pass", "run_once"], sorted(callers)
     assert all(len(v) == 1 for v in callers.values()), {k: len(v) for k, v in callers.items()}
     fns = {n.name: n for n in tree.body if isinstance(n, ast.FunctionDef)}
     run_once = fns["run_once"]
     gates = [n for n in ast.walk(run_once) if isinstance(n, ast.If) and ast.unparse(n.test) == "not _csv_fence_tripped"
              and any(c is callers["run_once"][0] for s in n.body for c in ast.walk(s))]
     assert len(gates) == 1
+    assert [k.arg for k in callers["_pay_dead_pass"][0].keywords] == ["skip"]
+    pays = [n for n in ast.walk(tree) if isinstance(n, ast.Call) and getattr(n.func, "id", None) == "_pay_dead_pass"]
+    assert len(pays) == 1
+    around = [n for n in ast.walk(run_once) if isinstance(n, (ast.If, ast.Try))
+              and any(c is pays[0] for s in n.body for c in ast.walk(s))]
+    tests = [ast.unparse(n.test) for n in around if isinstance(n, ast.If)]
+    assert tests[-2:] == ["_dead and status == 'no_change'", "_here() == 'cloud'"], tests
+    held = [n for n in around if isinstance(n, ast.Try) and "store.release_lease(" in ast.unparse(n.finalbody)]
+    assert len(held) == 1, "the unit's lease is still held"
+    src = ast.unparse(held[0])
+    assert src.index("unrecorded.end(") < src.index("_pay_dead_pass(") < src.rindex("store.release_lease(")
     left = [n for n in ast.walk(run_once) if isinstance(n, ast.Call)
             and getattr(n.func, "id", None) == "_drain_leftover_retries"]
     assert len(left) == 1

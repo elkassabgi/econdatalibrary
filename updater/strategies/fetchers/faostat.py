@@ -53,6 +53,7 @@ from ... import config, merge, blob
 from ...errors import DefinitiveError
 from ..base import Result
 from ._common import CURSOR_CAP, Tally, cursors_from_table, finalize, merge_cursor_map
+from ._state_file import load_state
 
 # Reuse the production parser (header-driven role mapping + stable key builder).
 # Importing the module also pins the exact key construction used in clean_full,
@@ -137,13 +138,7 @@ def _load_sidecar(out_dir: str) -> dict:
     # blob-routed (R36): the vintage sidecar lives beside the data in the STORE (R2 in CI),
     # not on the ephemeral runner disk — otherwise every CI run starts with an empty sidecar
     # and re-downloads all 68 domains.
-    raw = blob.read_bytes(os.path.join(out_dir, VINTAGE_SIDECAR))
-    if not raw:
-        return {}
-    try:
-        return json.loads(raw.decode("utf-8"))
-    except (ValueError, UnicodeDecodeError):
-        return {}
+    return load_state(out_dir, VINTAGE_SIDECAR, SOURCE)
 
 
 def _save_sidecar_atomic(out_dir: str, data: dict) -> None:
@@ -321,6 +316,7 @@ def update(unit, since) -> Result:
     out_dir = config.source_dir(SOURCE)
     os.makedirs(out_dir, exist_ok=True)
 
+    sidecar = _load_sidecar(out_dir)
     ds = _fetch_manifest(raise_transient=True)  # manifest outage -> TransientError
     if not ds:
         # 200 but unparseable manifest body -> structural; keep existing data.
@@ -330,7 +326,6 @@ def update(unit, since) -> Result:
     only_cfg = (unit.config or {}).get("only")
     only = set(only_cfg) if only_cfg else None
 
-    sidecar = _load_sidecar(out_dir)
     tally = Tally()
     cursors: dict[str, str] = {}
     for d in ds:

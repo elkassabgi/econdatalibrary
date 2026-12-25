@@ -33,6 +33,7 @@ HONEST STATUS (Tally + finalize):
     added_unit(n)    rows successfully parsed (n>0 new, n==0 net-empty-but-flowed)
     empty_unit()     a legitimately quiet tail (no time codes newer than the boundary)
                      or a table the catalog lists but PxWeb now 404/400s with no history
+    missing_unit()   a refused query (400/403) for a table that we hold -> named, partial
     transient_unit() timeout / 5xx / 429 / network drop / non-JSON 200 -> KEEP GOING
     structural_unit() a 200 with a real metadata envelope (variables present) but the
                      time dimension is gone, OR a FULL (no-date-filter) fetch of a
@@ -59,6 +60,7 @@ import requests
 
 from ... import config, blob, merge
 from ...errors import TransientError, DefinitiveError
+from ._table_width import Narrow, Width
 from ._common import (Deadline, Tally, finalize, load_rotation, parse_retry_after_s,
                       retry_after_seconds, rotate_after, sane_since, save_rotation)
 # Imported, not read from a file at run time: an unreadable list must stop the fetcher, never let a
@@ -67,6 +69,7 @@ from ._hagstofa_quarantine import QUARANTINE
 # The reviewed FROZEN list (PLAN_v2 3(b), VERDICT 2 K5): imported and checked HERE, so an inadmissible entry (a
 # quarantined table, an unadmitted reason, no evidence) stops the fetcher from loading - fail closed.
 from ._hagstofa_frozen import FROZEN, check_admission
+from ._state_file import load_state
 check_admission(FROZEN, QUARANTINE)
 
 import sys
@@ -208,6 +211,9 @@ def _key_scheme(key: str, prefix: str) -> tuple:
     return tuple(seg.split("=", 1)[0] for seg in rest.split(":") if "=" in seg) if rest else ()
 
 
+_WIDTH = Width(SOURCE)                      # what each table held in its last full period (_table_width)
+
+
 def _per_table_profile(path: str, boundary: dict | None = None, all_keys: dict | None = None,
                        codes: dict | None = None) -> tuple[dict[str, dt.date], dict[str, dict]]:
     """For a db parquet, per TABLE prefix: max(obs_date), and the key schemes stored ({scheme: rows}).
@@ -238,6 +244,7 @@ def _per_table_profile(path: str, boundary: dict | None = None, all_keys: dict |
     dates = t.column("obs_date").to_pylist()
     prefs: list = []
     kfirst: dict = {}                # series_key -> (prefix, first obs_date or None); this file only
+    klast: dict = {}                 # series_key -> last sane obs_date; this file only
     for k, o in zip(keys, dates):
         prefs.append(None)
         pref = _table_of(k)          # table prefix = up to and including the '.px' segment
@@ -264,6 +271,12 @@ def _per_table_profile(path: str, boundary: dict | None = None, all_keys: dict |
             prev = sane_out.get(pref)
             if prev is None or o > prev:
                 sane_out[pref] = o
+            if k not in klast or o > klast[k]:
+                klast[k] = o
+    _WIDTH.read(klast, _table_of, sane_out)
+    for pref, o in sane_out.items():
+        if sane_since(out[pref]) is not None:
+            out[pref] = o            # the last FULL period, where read() set it back
     if boundary is not None and "value" in t.column_names:
         for k, o, v, pref in zip(keys, dates, t.column("value").to_pylist(), prefs):
             if pref is None or o is None:
@@ -1103,17 +1116,29 @@ def _fetch_with_meta(sess, url, meta, path, prefix, since_date):
     if not time_codes:
         return [], "empty"          # full fetch but the time dim has no values at all
 
-    body = {"query": _build_query(variables, tvar, time_codes),
-            "response": {"format": "json-stat2"}}
+    query, *parts = _WIDTH.plan(prefix, _build_query(variables, tvar, time_codes), variables, tvar.get("code"),
+                                lambda c: parse_date(str(c)), MAX_CELLS)
+    body = {"query": query, "response": {"format": "json-stat2"}}
     resp = _post_data(sess, url, body)
     _pause(sess)
     if resp is None:
-        # PxWeb rejected the query (400/403). On an incremental tail this is benign
-        # (treat as quiet); on a full fetch of a table with no history it's empty.
-        return [], ("quiet" if since_date is not None else "empty")
+        if no := _WIDTH.refused(prefix):
+            raise no
+        # PxWeb rejected the query (400/403) for periods that the table's own metadata lists. A table
+        # that we hold did not get them: named, partial. With no history it is empty.
+        return [], ("refused" if since_date is not None else "empty")
 
     meta_time_code = next((v.get("code") for v in variables if v.get("time") is True), None)
     rows = parse_jsonstat2(resp, prefix, meta_time_code)
+
+    def _part(q):
+        got = _post_data(sess, url, {"query": q, "response": {"format": "json-stat2"}})
+        _pause(sess)
+        return None if got is None else parse_jsonstat2(got, prefix, meta_time_code)
+
+    rows += _WIDTH.more(prefix, parts, _part)
+    if why := _pxweb.time_in_key(rows, prefix, meta_time_code):
+        raise Narrow(why)
     if not rows:
         # 200 but parse yielded nothing.
         body_has_values = bool(resp.get("value")) if isinstance(resp, dict) else False
@@ -1124,7 +1149,7 @@ def _fetch_with_meta(sess, url, meta, path, prefix, since_date):
         # Incremental tail with no usable rows in the window (quiet), or a never-stored
         # table whose body we can't parse (not in the dataset) -> empty.
         return [], ("quiet" if since_date is not None else "empty")
-    return rows, "data"
+    return rows + _WIDTH.older(prefix, rows, _part), "data"
 
 
 # --------------------------------------------------------------------------- #
@@ -1137,6 +1162,7 @@ def update(unit, since) -> Result:  # noqa: ARG001  (since handled per-table via
     # used to start 0.7-1.0 min after the unit), so the budget bounds the whole pass.
     budget_min, budget_why = _budget_minutes()
     dl = Deadline(minutes=budget_min)
+    _WIDTH.deadline = dl
     print(f"[{SOURCE}] budget {dl.budget_min:.1f} min ({budget_why})", flush=True)
 
     out_dir = config.source_dir(SOURCE)
@@ -1191,12 +1217,10 @@ def update(unit, since) -> Result:  # noqa: ARG001  (since handled per-table via
     withdrawn_before = dict(sess._hagstofa_withdrawn)
     # {table prefix: {dimension: {code: label}}} as of each table's last clean merge (review R1124).
     lpath = os.path.join(out_dir, LABELS_FILE)
-    try:
-        raw_l = blob.read_bytes(lpath)
-        label_maps = json.loads(raw_l.decode("utf-8")) if raw_l else {}
-    except Exception:                                        # noqa: BLE001 - unreadable: re-seed
-        label_maps = {}
-    label_maps = label_maps if isinstance(label_maps, dict) else {}
+    # Not read as {} when it cannot be read: no table then had labels to compare with, and the save wrote over the file.
+    label_maps = load_state(out_dir, LABELS_FILE, SOURCE,
+                            "do not delete this file and do not write {}: the next load of each table then sees no moved "
+                            "label; put an older copy back")
     labels_before = json.dumps(label_maps, sort_keys=True)
     sess._hagstofa_labels = {}
     unchecked = []                   # tables that merged with no stored value to compare against
@@ -1297,6 +1321,11 @@ def update(unit, since) -> Result:  # noqa: ARG001  (since handled per-table via
 
             try:
                 rows, outcome = _fetch_table(sess, db, tpath, prefix, since_date, dl=dl)
+                _WIDTH.book(tally, prefix)
+            except Narrow as e:
+                e.book(tally)
+                last_done, first, streak = _work_key((db, t)), False, 0
+                continue
             except BudgetCut as e:
                 # the budget ran out inside this table's requests: nothing failed (R303)
                 _stat(sess, "budget_cuts")
@@ -1356,6 +1385,9 @@ def update(unit, since) -> Result:  # noqa: ARG001  (since handled per-table via
             if outcome == "structural":
                 tally.structural_unit(tpath)  # finalize() raises DefinitiveError
                 refused.add(prefix)
+                continue
+            if outcome == "refused":
+                tally.missing_unit(SOURCE, tpath, "query refused (HTTP 400 or 403)", held=True, refused=True)
                 continue
             if outcome in ("empty", "quiet"):
                 tally.empty_unit(tpath)

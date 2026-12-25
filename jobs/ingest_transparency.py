@@ -1,9 +1,12 @@
 #!/usr/bin/env python3
 """Transparency International — Corruption Perceptions Index (CPI), 180 countries.
 
-License: CC BY-ND 4.0 (TI) / CC BY 4.0 (OWID)
+License: CC BY 4.0, the data set of TI and the copy at Our World in Data
 Source: https://www.transparency.org/en/cpi
         via OWID: https://ourworldindata.org/grapher/ti-corruption-perception-index.csv
+
+THIS PROGRAM MADE THE FIRST LOAD. The updates come from updater/strategies/fetchers/transparency_ti.py, which reads the
+copy AND TI's table at the Humanitarian Data Exchange: the older copy ended in 2024 when CPI 2025 was out.
 
 Coverage:
   * CPI Score (0=highly corrupt, 100=very clean), 2012–2024

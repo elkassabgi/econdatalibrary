@@ -174,6 +174,16 @@ test("series: a licence refusal (451) comes before the key message", async () =>
   assert.match(r.text, /HTTP 451 \(not_redistributable — publisher terms\)/);
   assert.doesNotMatch(r.text, /API KEY NEEDED/);
 });
+test("series: a retired id (410) gives its new ids, and comes before the key message", async () => {
+  const gone = () => json({ error: "id_replaced", detail: "This series number is closed: bea:SAINC4:50:01000 = Wages", new_ids: ["bea:SAINC4:50:01000"] }, 410);
+  stub(seriesRoutes("bea:50:01000", () => json({}, 500), gone));
+  for (const tool of ["get_econ_series", "get_econ_series_metadata"]) {
+    const r = await call(tool, { series_id: "bea:50:01000" });
+    assert.equal(r.isError, true);
+    assert.match(r.text, /HTTP 410 \(id_replaced — This series number is closed: bea:SAINC4:50:01000 = Wages\)/, tool);
+    assert.doesNotMatch(r.text, /API KEY NEEDED|does not know/);
+  }
+});
 test("series: a refused key says so and does not show the key", async () => {
   const calls = stub(seriesRoutes("bls:X", () => json({ error: "auth_required", detail: "key" }, 401)));
   const r = await call("get_econ_series", { series_id: "bls:X" }, KEY);
@@ -536,6 +546,49 @@ test("check values: real, empty and all-zero series are told apart; no key is an
   assert.match(r.text, /half or more of the value cells are empty/, "exactly half too");
   stub(seriesRoutes("bls:X", () => json({}, 500)));
   assert.match((await call("check_econ_series_values", { series_id: "bls:X" })).text, /API KEY NEEDED/);
+});
+
+// ── a table that is given in one file for each year (api/CONTRACT.md) ──
+const YEARS_NOTE = "This table has 300,000,000 rows. That is too much for one file, so we give it as 3 files, one for each year from 2022 to 2024.";
+const YEARS = [{ year: "2022", rows: 90000000 }, { year: "2023", rows: 110000000 }, { year: "2024", month: "01", piece: 2, rows: 100000000 }];
+const IN_YEARS = { ...META, series_id: "scb:T", csv_url: null, files_note: YEARS_NOTE, files: YEARS };
+test("a table in years: without a year the tools name the files and ask for no data and no key", async () => {
+  for (const tool of ["get_econ_series", "check_econ_series_values"]) {
+    for (const key of [null, KEY]) {
+      stub(seriesRoutes("scb:T", () => { throw new Error("must not be asked"); }, () => json(IN_YEARS)));
+      const r = await call(tool, { series_id: "scb:T" }, key);
+      assert.equal(r.isError, true);
+      assert.match(r.text, /^scb:T: IN SEVERAL FILES - no data was read\. This table has 300,000,000 rows\./);
+      assert.match(r.text, /year=2022 \(90,000,000 rows\); year=2023 .*year=2024 month=01 piece=2 [\s\S]*One year is not the whole table/);
+      assert.doesNotMatch(r.text, /API KEY NEEDED/);
+    }
+  }
+});
+test("a table in years: the chosen file is asked for, and the answer says that it is one year", async () => {
+  for (const tool of ["get_econ_series", "check_econ_series_values"]) {
+    const body = "series_id,obs_date,value\nk,2024-01-01,1.5\n";
+    const calls = stub(seriesRoutes("scb:T", () => new Response(body, { headers: { "content-type": "text/csv", "content-length": String(body.length) } }), () => json(IN_YEARS)));
+    const r = await call(tool, { series_id: "scb:T", year: "2024", month: "01", piece: 2 }, KEY);
+    assert.equal(r.isError, false, r.text);
+    assert.match(r.text, /scb:T \(only year 2024, month 01, piece 2\)/);
+    const q = calls.find((c) => c.url.pathname.endsWith(".csv"))!.url.searchParams;
+    assert.deepEqual([q.get("year"), q.get("month"), q.get("piece"), q.get("raw")], ["2024", "01", "2", "1"]);
+  }
+});
+test("month and piece without a year are refused before any request, also with dates beside a year", async () => {
+  const calls = stub(seriesRoutes("scb:T", () => { throw new Error("must not be asked"); }, () => json(IN_YEARS)));
+  for (const a of [{ month: "03" }, { piece: 2 }]) for (const tool of ["get_econ_series", "check_econ_series_values"]) {
+    const r = await call(tool, { series_id: "scb:T", ...a }, KEY);
+    assert.ok(r.isError && /month and piece need year\. No data was read/.test(r.text), r.text);
+  }
+  assert.match((await call("get_econ_series", { series_id: "scb:T", year: "2024", date_from: "2024-02-01" }, KEY)).text, /use year, or date_from and date_to, not both/);
+  assert.equal(calls.length, 0);
+});
+test("a table in years: the refusal of the data call is relayed when the metadata could not be read", async () => {
+  stub(seriesRoutes("scb:T", () => json({ error: "table_in_years", detail: YEARS_NOTE, files: YEARS.slice(0, 1) }, 400), () => json({}, 500)));
+  const r = await call("get_econ_series", { series_id: "scb:T" }, KEY);
+  assert.equal(r.isError, true);
+  assert.match(r.text, /^scb:T: IN SEVERAL FILES .*\nThe files: year=2022 \(90,000,000 rows\)\./);
 });
 
 // ── a series for which the publisher shows no number (no_published_values) ──

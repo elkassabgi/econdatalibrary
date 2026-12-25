@@ -45,10 +45,12 @@ owed. Until the pass is recorded, the next one returns the same Result again, wi
 """
 from __future__ import annotations
 
+import glob
 import hashlib
 import io
 import json
 import os
+import shutil
 import tarfile
 import tempfile
 
@@ -117,6 +119,24 @@ def _load(out_dir) -> dict:
         return {}
 
 
+SPARE_BYTES = 20 * 1024 ** 3        # what must stay free on each drive while the new shards lie beside the old ones
+
+
+def _refuse_without_room(ds: str, archive_bytes: int) -> None:
+    """The new shards are written beside the stored ones and replace them at the end, so for some minutes the drive holds
+    both, and the archive too if the temporary folder is on it. A full drive stops every other program that writes there."""
+    stored = sum(os.path.getsize(p) for p in glob.glob(os.path.join(glob.escape(J.OUT), f"{ds}__*.parquet")))
+    # No stored shard to measure (first run, or a store that is not on this drive): twice the packed archive. The 834
+    # shards of both datasets had about the size of the two archives (1.4 GB and 1.6 GB, registry.yaml).
+    need = archive_bytes + max(int(1.2 * stored), 2 * archive_bytes)
+    for folder in (J.OUT, tempfile.gettempdir()):
+        free = shutil.disk_usage(folder).free
+        if free < need + SPARE_BYTES:
+            raise TransientError(f"noaa/{ds}: refused, no room at {os.path.basename(folder) or 'the drive'}: "
+                                 f"{free / 1e9:,.1f} GB free, {need / 1e9:,.1f} GB needed and {SPARE_BYTES / 1e9:,.0f} GB "
+                                 f"to spare. Nothing was written; the stored data stays")
+
+
 def _stream_dataset(ds: str, sess, station_meta: dict, tally: Tally) -> tuple[int, int]:
     """Download one archive and melt every member into its country shard.
 
@@ -126,10 +146,12 @@ def _stream_dataset(ds: str, sess, station_meta: dict, tally: Tally) -> tuple[in
     """
     url = J.DATASETS[ds]["archive"]
     tmp = os.path.join(tempfile.gettempdir(), f"noaa_{ds}_latest.tar.gz")
+    sw = None
     try:
         with sess.get(url, headers=UA, timeout=3600, stream=True) as r:
             r.raise_for_status()
             declared = int(r.headers.get("Content-Length") or 0)
+            _refuse_without_room(ds, declared)
             with open(tmp, "wb") as fh:
                 for chunk in r.iter_content(chunk_size=8 << 20):
                     fh.write(chunk)
@@ -188,6 +210,8 @@ def _stream_dataset(ds: str, sess, station_meta: dict, tally: Tally) -> tuple[in
     except Exception as e:                                   # noqa: BLE001
         raise TransientError(f"noaa/{ds}: {e!r}") from e
     finally:
+        if sw is not None:
+            sw.abort()                       # after sw.close() there is nothing to drop
         try:
             os.remove(tmp)
         except OSError:
@@ -240,7 +264,7 @@ def update(unit, since) -> Result:
         print("[noaa] ghcnd-stations.txt absent — sidecars will carry no station names "
               "or coordinates (observations are unaffected)", flush=True)
 
-    pending.forget([ARCHIVES])                               # the shards are written over in place
+    pending.forget([ARCHIVES])                               # before the shards are replaced
     total = 0
     for ds in sorted(J.DATASETS):
         n, _ = _stream_dataset(ds, sess, station_meta, tally)

@@ -25,8 +25,10 @@ single-PUT limit (state.db.zst ~tens of MB, per-source parquet ≤ ~4.6 GB;
 giants never publish through CI at all, plan §3.4).
 """
 from __future__ import annotations
+import errno
 import hashlib
 import io
+import json
 import os
 import sys
 import threading
@@ -34,7 +36,13 @@ import time
 import shutil
 import uuid
 
+import pyarrow as pa
 import pyarrow.parquet as pq
+
+from core.atomic import to_disk
+
+from .errors import DefinitiveError, StoreFileUnreadable
+from .notes import STORE_UNREADABLE_NOTE
 
 # ---------------------------------------------------------------------------
 # Layer 1 — path primitives used directly by the ~75 fetchers.
@@ -71,6 +79,64 @@ def _path_to_key(path: str) -> str:
     return norm[i + len("/data/"):]
 
 
+def _to_disk(tmp: str) -> None:
+    """The bytes of `tmp` are on the disk before it becomes the store file (core.atomic.to_disk). Under r2 the local file is
+    only a copy for this run, and nothing waits for it."""
+    if _r2_routed() is None:
+        to_disk(tmp)
+
+
+# "NO ROWS" AND "CANNOT BE READ" ARE TWO ANSWERS (2026-12-24). row_count gave 0 for a file that was there and could not be
+# read, and every guard of the form `if old_rows and new < old_rows * floor` was then off, just when it was needed.
+# stored_rows raises, and a guard asks that. row_count still gives a number, because many callers only add numbers up
+# after their merges, and an error there would lose the CSV step of what was merged; but the file is noted here, and
+# orchestrate.run_once then puts its name first in the error of the unit, which is no longer ok.
+_UNREADABLE: dict = {}
+
+
+def note_unreadable(path: str, why) -> StoreFileUnreadable:
+    """Note the file for the unit in work; returns the error for the caller that must stop."""
+    norm = str(path).replace("\\", "/")
+    name = norm[norm.rfind("/data/") + len("/data/"):] if "/data/" in norm else norm
+    _UNREADABLE[name] = f"{type(why).__name__}: {str(why)[:120]}"
+    return StoreFileUnreadable(f"{STORE_UNREADABLE_NOTE}: {name} ({_UNREADABLE[name]}), existing data kept")
+
+
+def unreadable_reset() -> None:
+    _UNREADABLE.clear()
+
+
+def unreadable_text() -> str:
+    """'' or one segment for the error of the unit: the files that could not be read since unreadable_reset."""
+    if not _UNREADABLE:
+        return ""
+    names = sorted(_UNREADABLE)
+    more = f" and {len(names) - 10} more" if len(names) > 10 else ""
+    return f"{STORE_UNREADABLE_NOTE}: {', '.join(names[:10])}{more} ({_UNREADABLE[names[0]]})".replace(";", ",")
+
+
+_LOOK_BYTES = 1 << 24
+
+
+def is_damage(e: BaseException, path: str) -> bool:
+    """Does this error of a read say that the file itself is bad? Not: absent, held by another program, too many open
+    files, or (under r2) a fault of the connection. pyarrow's own OSError for bad content has no errno, and neither has the
+    one for a file of which another program has locked a part: so the file is read once more without pyarrow."""
+    if _r2_routed() is not None:
+        return isinstance(e, pa.ArrowInvalid)
+    if not (isinstance(e, pa.ArrowInvalid) or isinstance(e, OSError) and e.errno in (None, errno.EIO)):
+        return False
+    try:
+        with open(path, "rb", buffering=0) as f:
+            while f.read(_LOOK_BYTES):
+                pass
+    except (PermissionError, FileNotFoundError):
+        return False
+    except OSError:
+        pass
+    return True
+
+
 def exists(path: str) -> bool:
     r2 = _r2_routed()
     if r2 is not None:
@@ -93,7 +159,10 @@ def read_table(path: str, columns=None):
         if data is None:
             raise FileNotFoundError(f"R2 object absent for {path!r}")
         return pq.read_table(io.BytesIO(data), columns=columns)
-    return pq.read_table(path, columns=columns)
+    # partitioning=None: the FILE's own columns, as the R2 branch gives. By default Arrow adds a
+    # column for a folder named period=2013q3, and merge then refuses the source's next write to
+    # that file ("new data is missing column(s) ['period']").
+    return pq.read_table(path, columns=columns, partitioning=None)
 
 
 def iter_batches(path: str, columns=None, batch_size: int = 1_000_000):
@@ -157,13 +226,27 @@ def read_metadata(path: str):
     return pq.read_metadata(path)
 
 
+def refuse_twin_name(path: str) -> None:
+    """Raise when the disk has a file at `path` whose name differs only in capital letters.
+
+    R2 keeps "AL.parquet" and "Al.parquet" as two objects. A Windows disk opens the same file for both, so a write of the
+    second name would replace or extend the data of the first (WID lists the countries AL and Al, 2026-12-24)."""
+    if os.path.exists(path):
+        have, name = os.path.basename(os.path.realpath(path)), os.path.basename(path)
+        if have != name and have.lower() == name.lower():
+            raise DefinitiveError(f"NAME REFUSED: {name} and the stored {have} differ only in capital letters and are one file on "
+                                  "this disk; nothing was written")
+
+
 def write_table_atomic(path: str, table, compression: str = "zstd") -> None:
+    refuse_twin_name(path)
     os.makedirs(os.path.dirname(path), exist_ok=True)
     # Per-process+per-call unique temp name so two concurrent writers (different
     # runners/threads) can never clobber each other's in-progress temp file.
     tmp = f"{path}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp"
     try:
         pq.write_table(table, tmp, compression=compression)
+        _to_disk(tmp)
         # RETRY THE REPLACE. os.replace onto an existing file is atomic on POSIX but can fail
         # on Windows with PermissionError(13) whenever anything holds a transient handle on
         # the target - an antivirus scanning the file we just wrote, an indexer, or a reader
@@ -265,11 +348,13 @@ def write_bytes_atomic(path: str, data: bytes) -> None:
     """Atomic publish of a non-parquet sidecar, R2-routed (tmp + os.replace locally,
     single PUT on R2; the local file doubles as the scratch-store mirror, same
     contract as write_table_atomic)."""
+    refuse_twin_name(path)
     os.makedirs(os.path.dirname(path), exist_ok=True)
     tmp = f"{path}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp"
     try:
         with open(tmp, "wb") as fh:
             fh.write(data)
+        _to_disk(tmp)
         # Retried for the Windows transient-handle race exactly as commit_local_file retries it: a
         # reader holding the sidecar open makes os.replace raise PermissionError, and the statcan
         # lane's state write sits between a published merge and the record of it (lane review P1).
@@ -379,6 +464,8 @@ def commit_local_file(tmp_path: str, path: str) -> None:
     it, then under r2 the same single put_atomic of the file's bytes (so the object keeps a
     single-part ETag). Above _SINGLE_PUT_MAX_BYTES it streams a multipart upload instead.
     """
+    refuse_twin_name(path)
+    _to_disk(tmp_path)
     for attempt in range(6):
         try:
             os.replace(tmp_path, path)
@@ -459,21 +546,38 @@ def _r2_footer_buffer(r2, key: str) -> bytes | None:
     raise IOError(f"{key}: object changed during 3 footer reads")
 
 
-def row_count(path: str) -> int:
+def stored_rows(path: str) -> int:
+    """Rows of a stored parquet; 0 when there is no such file. RAISES StoreFileUnreadable when the file is there and its
+    row count cannot be read: the answer for a guard. Raises the error as it is when the file is not the cause (is_damage)."""
     r2 = _r2_routed()
     if r2 is not None:
         data = _r2_footer_buffer(r2, _path_to_key(path))
         if data is None:
             return 0
-        try:
-            return pq.read_metadata(io.BytesIO(data)).num_rows
-        except Exception:
-            return 0
-    if not os.path.exists(path):
+        src = io.BytesIO(data)
+    elif not os.path.exists(path):
         return 0
+    else:
+        src = path
     try:
-        return pq.read_metadata(path).num_rows
-    except Exception:
+        return pq.read_metadata(src).num_rows
+    except FileNotFoundError:                                            # taken away since the question above
+        return 0
+    except Exception as e:                                               # noqa: BLE001
+        if r2 is None and not is_damage(e, path):                              # under r2 the bytes are here already
+            raise
+        raise note_unreadable(path, e) from e
+
+
+def row_count(path: str) -> int:
+    """stored_rows for a total or a message: 0 also for a file that cannot be read; a damaged one is noted (_UNREADABLE)."""
+    try:
+        return stored_rows(path)
+    except StoreFileUnreadable:
+        return 0
+    except OSError:
+        if _r2_routed() is not None:
+            raise                                                        # a fault of the connection, as before
         return 0
 
 
@@ -545,6 +649,7 @@ class LocalBlob:
 
     def put_atomic(self, key: str, data: bytes, *, plain: bool = False) -> None:   # local files: bytes as given
         p = self._path(key)
+        refuse_twin_name(p)
         d = os.path.dirname(p)
         if d:
             os.makedirs(d, exist_ok=True)
@@ -552,6 +657,8 @@ class LocalBlob:
         try:
             with open(tmp, "wb") as f:
                 f.write(data)
+            if p.endswith(".parquet"):                 # a store file; a CSV can be made again, and there are many of them
+                _to_disk(tmp)
             os.replace(tmp, p)  # atomic publish, same guarantee as write_table_atomic
         finally:
             if os.path.exists(tmp):
@@ -565,6 +672,7 @@ class LocalBlob:
         p = self._path(key)
         if os.path.abspath(p) == os.path.abspath(src_path):
             return
+        refuse_twin_name(p)
         d = os.path.dirname(p)
         if d:
             os.makedirs(d, exist_ok=True)
@@ -1051,8 +1159,8 @@ def refuse_unless_live_checkout(what: str) -> None:
     same = lambda x, y: os.path.normcase(os.path.realpath(x)) == os.path.normcase(os.path.realpath(y))  # noqa: E731
     wrong = [f"{name} is {actual}, must be {want}" for name, actual, want in places if not same(actual, want)]
     if wrong:
-        raise cutover.CutoverRefused(f"refused: {what} changes what users are served, and after T0 only the "
-                                     f"live checkout may: " + "; ".join(wrong) + " (R1203)")
+        raise cutover.NotLiveCheckout(f"refused: {what} changes what users are served, and after T0 only the "
+                                      f"live checkout may: " + "; ".join(wrong) + " (R1203)")
     _live_checkout_ok[places] = _time.monotonic()
 
 
@@ -1450,13 +1558,68 @@ def backup_store_object(path: str, backup_key: str) -> str:
     return dst
 
 
-def delete_store_object(path: str) -> None:
+# After T0, two JSON lines for each store file that was deleted on purpose, in the state folder. It is not the licence
+# removal log: a line there blocks a restore of ALL CSVs of its source (core.licence_targets.removed_csv_prefixes).
+STORE_DELETES = "store_deletes.jsonl"
+
+
+def _store_deletes_path() -> str:
+    from core.catalog_path import LIVE_STORE_ROOT                         # noqa: PLC0415 - as refuse_unless_live_checkout
+    return os.path.join(LIVE_STORE_ROOT, "data", "_aqueduct", STORE_DELETES)
+
+
+def _record_store_delete(rec: dict) -> None:
+    """One line, on the disk when this returns. Raises when it cannot be written."""
+    path = _store_deletes_path()
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "ab+") as fh:
+        at = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+        line = (json.dumps({"at": at, **rec}) + "\n").encode("utf-8")
+        if fh.seek(0, os.SEEK_END):
+            fh.seek(-1, os.SEEK_END)
+            if fh.read(1) != b"\n":                                       # the last line was cut: this one stands alone
+                line = b"\n" + line
+        fh.write(line)
+        fh.flush()
+        os.fsync(fh.fileno())
+
+
+def ended_store_deletes() -> list[dict]:
+    """The deletes that ended: the first line of each with "ended", the time of its second line. A delete without a second
+    line is not in the list, and a line that cannot be read counts as not there: both can only hide a delete, so a file
+    that is gone is then said to be gone without a record."""
+    path = _store_deletes_path()
+    if not os.path.exists(path):
+        return []
+    begun, out = {}, []
+    with open(path, encoding="utf-8", errors="replace") as fh:
+        for line in fh:
+            try:
+                rec = json.loads(line)
+                if rec["step"] == "begin":
+                    begun[rec["id"]] = rec
+                elif rec["step"] == "end":                    # without its beginning: a KeyError, as if it was not there
+                    out.append({**begun.pop(rec["id"]), "ended": rec["at"]})
+            except (ValueError, KeyError, TypeError):
+                continue
+    return out
+
+
+def delete_store_object(path: str, *, tool: str, reason: str) -> None:
     """Remove the store object at `path` (after a proved backup_store_object). Before T0 the R2 object, as the
-    tools did; after T0 the local file."""
+    tools did; after T0 the local file, between two lines in STORE_DELETES (file, size, sha256, tool, reason, UTC time): the
+    first is on the disk before the file goes, and if it cannot be written, or the file cannot be read, nothing is deleted.
+    updater/store_audit.py reads them: a DAMAGED file on its list that vanished without them stays in red."""
     from core import cutover                                              # noqa: PLC0415
     if not cutover.is_cut_over():
         r2 = R2Blob()
         r2.client.delete_object(Bucket=r2.bucket, Key=_path_to_key(path))
         return
     _refuse_store_change_without_the_lock(f"a delete of {path}")
+    name, this = _path_to_key(path), uuid.uuid4().hex
+    with open(path, "rb") as fh:
+        sha, size = hashlib.file_digest(fh, "sha256").hexdigest(), os.fstat(fh.fileno()).st_size
+    _record_store_delete({"step": "begin", "id": this, "file": name, "size": size, "sha256": sha, "tool": tool,
+                          "reason": reason})
     os.remove(path)
+    _record_store_delete({"step": "end", "id": this, "file": name})

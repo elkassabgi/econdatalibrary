@@ -342,6 +342,9 @@ def test_metadata_description_citation_fallback(store):
             ("bls:FALLBACK_TEST", "bls", "synthetic fallback", "M", "macro",
              "us-public-domain", None,
              json.dumps({"description": "raw desc here", "citation": "Producer X (2026)"})))
+        for source, name, home in (("cite1", "Producer Y", "https://y.example"), ("cite2", "Producer Z", None), ("cite3", " ", "https://x.example")):
+            conn.execute("INSERT INTO source (source_id, name, homepage) VALUES (?,?,?)", (source, name, home))
+            conn.execute("INSERT INTO series (series_id, source_id, title) VALUES (?,?,'t')", (f"{source}:A", source))
         for sid, mark in (("bls:NO_VALUES_1", "withheld"), ("bls:NO_VALUES_2", "not_shown")):
             conn.execute("INSERT INTO series (series_id, source_id, title, start_date, end_date, metadata) "
                          "VALUES (?, 'bls', 't', '2001-12-31', '2020-12-31', ?)", (sid, json.dumps({"no_values": mark})))
@@ -377,6 +380,12 @@ def test_metadata_description_citation_fallback(store):
         assert m["description"] == "raw desc here"
         assert m["citation_short"] == "Producer X (2026)"
         assert m["citation_long"] == "Producer X (2026). Compiled by Elkassabgi Data Library."
+        # No citation in the row: the words of core/build_series_metadata.py, as api/worker/src/citation.ts makes them.
+        end = "Compiled and redistributed by the Elkassabgi Data Library."
+        for sid, short, long in (("cite1:A", "Producer Y.", f"Producer Y. Retrieved from https://y.example. {end}"),
+                                 ("cite2:A", "Producer Z.", f"Producer Z. {end}"), ("cite3:A", None, None)):
+            code, m = _get_json(base, f"/v1/series/{_enc(sid)}.metadata.json")
+            assert (code, m.get("citation_short"), m.get("citation_long")) == (200, short, long)
         # A row that says "the publisher shows no number": the same answers as api/worker/src/noValues.ts.
         # The publisher is named for bea only. The control is the unmarked row of the same source above.
         for sid, sentence in (("bls:NO_VALUES_1", "The publisher withholds all values of this series"),
@@ -397,6 +406,63 @@ def test_metadata_description_citation_fallback(store):
         except subprocess.TimeoutExpired:
             proc.kill()
         shutil.rmtree(tmpdir, ignore_errors=True)
+
+
+def test_year_files_give_the_answers_of_the_worker(store, tmp_path):
+    """tests/fixtures/year_files_cases.json: requests about a table in one file for each year, with the answers of the worker
+    (api/worker/test/yearFiles.test.ts checks the same file). The local server must give each of them."""
+    import gzip
+    import http.client
+    import shutil
+    import sqlite3
+    import threading
+
+    import devserver
+    with open(os.path.join(_REPO, "tests", "fixtures", "year_files_cases.json"), encoding="utf-8") as fh:
+        doc = json.load(fh)
+    big, one = doc["year_table"], doc["one_file"]
+    cat = str(tmp_path / "with_year_table.db")
+    shutil.copy(store["catalog"], cat)
+    con = sqlite3.connect(cat)
+    con.execute("INSERT INTO series (series_id, source_id, title, metadata) VALUES (?, 'bls', 'zz year table', ?)", (big, '{"year_files": true}'))
+    con.commit()
+    assert con.execute("SELECT COUNT(*) FROM series WHERE series_id=?", (one,)).fetchone() == (1,)
+    con.close()
+
+    def put(key, value):
+        path = tmp_path.joinpath(*key.split("/"))
+        path.parent.mkdir(parents=True, exist_ok=True)
+        data = (value if isinstance(value, str) else json.dumps(value)).encode("utf-8")
+        path.write_bytes(gzip.compress(data) if key.endswith("2024.csv") else data)
+        return path
+
+    srv = devserver.make_server("127.0.0.1", 0, devserver._Cfg(str(tmp_path / "clean_full"), cat, store["state"]))
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    try:
+        assert len(doc["cases"]) > 30
+        for c in doc["cases"]:
+            paths = {k: put(k, v) for k, v in doc["objects"].items()}
+            if "list" in c:
+                key = next(k for k in paths if k.endswith("list.json"))
+                paths[key].unlink() if c["list"] is None else put(key, c["list"])
+            con = http.client.HTTPConnection("127.0.0.1", srv.server_address[1], timeout=30)
+            con.request("GET", c["get"])
+            r = con.getresponse()
+            data, csv_route, bundle = r.read(), ".csv" in c["get"], c["get"].startswith("/v1/bundle")
+            con.close()
+            body = data.decode("utf-8") if csv_route and r.status == 200 and not bundle else json.loads(data)
+            if bundle:
+                body = {"files": body["econdl:resource_url_count"], "unresolved": body["econdl:unresolved"], "resources": [
+                    {k: x[k] for k in ("name", "path", "econdl:series_ids", "econdl:files_by_year") if k in x} for x in body["resources"]]}
+            elif not csv_route:
+                body = {k: v for k, v in body.items() if k in c["answer"]["body"]}
+            got = {"status": r.status, "body": body, "part": r.getheader("X-Econdl-Part"), "name": r.getheader("Content-Disposition")}
+            assert got == c["answer"], (c["get"], c.get("list"))
+        code, page = _get_json(f"http://127.0.0.1:{srv.server_address[1]}", "/v1/catalog?source=bls")
+        assert code == 200 and {x["series_id"]: x.get("data_mark") for x in page["results"]} == {big: "In several files, by year", one: None}
+    finally:
+        srv.shutdown()
+        srv.server_close()
 
 
 def test_metadata_last_updated_fallback_to_unit_state(base_url, store):
@@ -482,6 +548,28 @@ def test_status_resolver_empty_zero_rows_in_window(base_url):
     code, ct, body = _get(base_url, f"/v1/series/{_enc(EX_BLS)}.csv?from=2099-01-01")
     assert code == 502, (code, body[:200])
     assert json.loads(body)["error"] == "resolver_empty"
+
+
+@pytest.mark.parametrize("fault,says", [("no period", ('no column "period"', "annual averages")),
+                                        ("two values", ("more than one value for a series and date",))])
+def test_a_malformed_bls_file_is_refused_by_name(base_url, store, fault, says):
+    """BLS puts annual averages beside the points; without `period` nobody can tell them apart. Two values on one date are
+    two answers. Both get a named 502, never a 500 and never a series with false points in it."""
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+    path = os.path.join(store["data_root"], "bls", "cu.parquet")
+    whole = pq.read_table(path)
+    url = f"/v1/series/{_enc(EX_BLS)}.csv"
+    other = whole.slice(0, 1).set_column(whole.schema.get_field_index("value"), "value", pa.array([1.0]))
+    pq.write_table(whole.drop(["period"]) if fault == "no period" else pa.concat_tables([whole, other]), path)
+    try:
+        code, _ct, body = _get(base_url, url)
+    finally:
+        pq.write_table(whole, path)
+    got = json.loads(body)
+    assert (code, got["error"], got["series_id"]) == (502, "data_unavailable", EX_BLS), body[:300]
+    assert all(s in got["detail"] for s in says), got["detail"]
+    assert _get(base_url, url)[0] == 200, "control: the whole file is served"
 
 
 def test_status_data_unavailable_vs_resolver_empty_distinct(store):

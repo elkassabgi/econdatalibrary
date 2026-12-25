@@ -74,6 +74,11 @@ TIME_CODES = frozenset({
     # StatFin explicit period-role codes
     "timeperiod_y", "timeperiod_m", "timeperiod_q",
 })
+# The names that say "the year" or "the time" and nothing else. A dimension with one of them that is not the chosen axis
+# would go into the series key, and the date would come from another dimension (a region code 1901, a goods code 2009).
+# A month or a quarter is not here: beside a year axis it belongs in the key.
+YEAR_NAMES = frozenset({"tid", "time", "aika", "year", "ar", "år", "ár", "aar", "aasta", "vuosi", "leto", "jahr", "gads", "gadi",
+                        "gadu", "année", "año", "timeperiod_y", "timeperiod_m", "timeperiod_q"})
 # INVARIANT: this MUST stay a strict superset of every per-source list in the tree
 # (jobs/ingest_{hagstofa,pxweb,scb,ssb,statfin,dst,bfs,stat_estonia,stat_slovenia}.py
 # + fetcher copies). A name dropped here is exactly what froze hagstofa MAN00000
@@ -158,6 +163,46 @@ def parse_period(s: str) -> "_dt.date | None":
     return None
 
 
+_SPAN = _re.compile(r"^(\d{4})\s*[-/\u2013]\s*(\d{4})$")
+
+
+def time_point(code, parse_fn=parse_period, marks=()):
+    """(date, mark) of one code of the axis that IS the time axis; (None, "") when it has no date.
+
+    First the caller's own grammar. Then two forms that the grammar must not have, because it is also the detector of
+    the time axis and a cohort or an age group can have the same form:
+      a span of years, "1986-1987" or "2016/2020": 31 December of the year in which it begins, as scb does (R331);
+      a period with a word of the publisher after it, one of `marks`: "2003 Forel\u00f8pig" is the date of 2003 and the mark.
+    A mark goes into the series key (marked_key), because the period without the mark can stand beside it."""
+    s = str(code or "").strip()
+    d = parse_fn(s)
+    if d is not None:
+        return d, ""
+    m = _SPAN.match(s)
+    if m:
+        y1, y2 = int(m.group(1)), int(m.group(2))
+        return (_dt.date(y1, 12, 31), "") if 1500 <= y1 <= y2 <= 2100 else (None, "")
+    period, _, mark = s.rpartition(" ")
+    if mark in marks and (d := parse_fn(period)) is not None:
+        return d, mark
+    return None, ""
+
+
+def time_points(codes, parse_fn=parse_period, marks=()):
+    """{code: (date, mark)} of a WHOLE time axis. A span that has the date of another code ("2016-2020" beside "2016" or
+    beside "2016-2018") gets its own code as the mark, so that no value takes the place of another one."""
+    out = {c: time_point(c, parse_fn, marks) for c in codes}
+    n = {}
+    for p in out.values():
+        n[p] = n.get(p, 0) + 1
+    return {c: (p[0], str(c).strip()) if p[0] and n[p] > 1 and _SPAN.match(str(c).strip()) else p for c, p in out.items()}
+
+
+def marked_key(key: str, mark: str) -> str:
+    """The series key of a value whose period has a mark: a series of its own."""
+    return f"{key}:period_mark={mark}" if mark else key
+
+
 def date_parse_rate(codes, parse_fn=parse_period, *, sane_lo=1500, sane_hi=2100):
     """Fraction of `codes` that parse to a sane-range date via `parse_fn`.
     A month axis ('0'..'11') scores 0.0; a year axis ('1949','1950',…) scores 1.0.
@@ -191,7 +236,7 @@ def resolve_time_dim(dim_ids, dim_codes, *, meta_time_code=None, role_time=None,
                      migration is byte-identical on working tables.
 
     Precedence: authoritative flag -> highest date-parse-rate (>= min_rate) with a
-    name-match tie-break -> literal name match as a last resort. A name match on an
+    name-match tie-break, never over a dimension with a name of YEAR_NAMES -> literal name match as a last resort. A name match on an
     index-coded axis can NEVER outrank an axis whose values are real dates."""
     # 1. AUTHORITATIVE — the upstream told us WHICH axis is time.
     #
@@ -250,7 +295,16 @@ def resolve_time_dim(dim_ids, dim_codes, *, meta_time_code=None, role_time=None,
         if rate > best_rate or (rate == best_rate and named and not best_named):
             best_i, best_rate, best_named = i, rate, named
     if best_i is not None:
-        return best_i
+        year = None if best_named else next(
+            (i for i, did in enumerate(dim_ids) if str(did).strip().lower() in YEAR_NAMES), None)
+        if year is None:
+            return best_i
+        # Another dimension IS the year by its name. Codes that look like years (1901 to 2099) are a coincidence then.
+        # The year axis is taken when its codes or labels hold a date, else no axis: never the other one.
+        for texts in (dim_codes, dim_labels or []):
+            if year < len(texts) and date_parse_rate(texts[year], parse_fn, sane_lo=sane_lo, sane_hi=sane_hi) > 0:
+                return year
+        return None
 
     # 3. LAST RESORT — no axis parses as SANE dates; fall back to a literal name match.
     #
@@ -311,6 +365,22 @@ def resolve_time_dim(dim_ids, dim_codes, *, meta_time_code=None, role_time=None,
                 if date_parse_rate(labels, parse_fn,
                                    sane_lo=sane_lo, sane_hi=sane_hi) > 0:
                     return i
+    return None
+
+
+def time_in_key(rows, table, time_code=None):
+    """None, or the text that says why the `rows` [(series key, date, value)] of one table must not be merged.
+
+    The parsers leave the date axis out of the key. When the axis that the publisher flags (`time_code`) stands in the
+    key, the date came from another dimension. A second dimension named after a year is right then (DST BYGV22 has
+    quarters and AAR). Without a flag the names of YEAR_NAMES are the only sign."""
+    for key in {r[0] for r in rows}:
+        for part in str(key).split(":"):
+            name, eq, _ = part.partition("=")
+            if eq and (name == str(time_code) if time_code else name.strip().lower() in YEAR_NAMES):
+                why = f"{table}: {len(rows)} rows not merged, the time axis {name} is in the series key and the date is not from it"
+                print(f"[pxweb] {why}", flush=True)
+                return why
     return None
 
 

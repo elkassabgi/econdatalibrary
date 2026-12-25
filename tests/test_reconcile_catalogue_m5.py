@@ -4,10 +4,14 @@ one test per path the reviewer's mutants showed no test could fail (M5: RM1-RM34
 refusing for another reason cannot hide the one under test. Planted data only; no real catalogue, no D1, no .env.
 """
 import ast
+import http.client
 import json
 import os
+import random
+import re
 import shutil
 import sqlite3
+import sys
 import time
 import types
 
@@ -16,6 +20,8 @@ import pytest
 from test_reconcile_catalogue import (  # noqa: F401 - the builder's fixtures, reused unchanged
     GATE, SECRET, FakeD1, _c1, _dry_summary, _grep_outputs, _plan_pipeline, _t0_build, agg, allow_for, cells, corecat,
     cp, env, lic, make_local, q, rc, rows, run_classify, set_t0, snapshot, src, srow)
+
+_REAL_LOAD_RUN_LOCATIONS = rc.load_run_locations
 
 
 def _say(capsys):
@@ -78,7 +84,7 @@ def _apply_argv(tmp, out, reh, sha):
             "--fts-measure", str(reh), "--sample-every", "0.01"]
 
 
-def test_rm3_to_rm7_apply_refuses_each_changed_input_by_its_own_check(env, monkeypatch, capsys):
+def test_rm3_to_rm7_apply_refuses_each_changed_input_by_its_own_check(env, live_checkout, monkeypatch, capsys):
     tmp, fake = env
     extra, reh = _t0_build(tmp, fake, [srow("c1src:1", unit="old"), srow("a:1")],
                            [srow("c1src:1", unit="new"), srow("a:1")])
@@ -848,6 +854,80 @@ def test_r2_l1_the_http_status_decides_before_the_text():
     assert k(RuntimeError('D1 econ-catalog: [{"code": 7500, "message": "response too large"}]')) == "size"
     assert k(RuntimeError("D1 econ-catalog: no such column: x")) == "other"
     assert k(OSError("timed out")) == "transient"
+
+
+@pytest.mark.parametrize("err", [http.client.IncompleteRead(b"half"), json.JSONDecodeError("cut", "{", 1)],
+                         ids=["incomplete-read", "cut-json"])
+def test_an_answer_cut_short_is_retried_on_the_same_page(env, monkeypatch, err):
+    """Neither error is an OSError or a RuntimeError, so one broken answer in thousands of pages ended the read."""
+    tmp, fake = env
+    monkeypatch.setattr(rc, "RETRY_SLEEPS", (0.0, 0.0, 0.0))
+    fake.add(rc.PRIMARY, "series", [srow(f"a:{i:03d}") for i in range(300)])
+    fake.finish()
+    local = make_local(tmp / "l.db", [srow("a:000")])
+    real, asked = fake.__call__, []
+
+    def cut(db, sql, params):
+        if "FROM series WHERE" in sql and db == rc.PRIMARY:
+            asked.append(list(params))
+            if len(asked) == 2:
+                raise err
+        return real(db, sql, params)
+    monkeypatch.setattr(rc, "D1_QUERY", cut)
+    snaps, _ = snapshot(fake, local, tmp / "snap", page_rows=200)
+    c = sqlite3.connect(snaps[rc.PRIMARY])
+    assert c.execute("SELECT COUNT(*) FROM series").fetchone()[0] == 300
+    c.close()
+    assert asked[1] == asked[2] and asked[1][1] == 200                 # the same page, not a halved one
+
+
+def test_a_failed_d1_call_prints_its_codes_and_nothing_else(env, monkeypatch, capsys):
+    tmp, fake = env
+    fake.finish()
+    local = make_local(tmp / "l.db", [srow("a:000")])
+
+    def refused(db, sql, params):
+        raise RuntimeError('D1 econ-catalog: HTTP 403 b\'{"errors":[{"code":7403,"message":"' + SECRET + '"}]}\'')
+    monkeypatch.setattr(rc, "D1_QUERY", refused)
+    assert rc.main(["probe", "--out", str(tmp / "p"), "--catalogue", local, "--budget-rows", "50000"]) == 1
+    said = _say(capsys)
+    assert "HTTP 403; D1 code 7403" in said and SECRET not in said
+
+
+def test_the_factored_gate_pattern_matches_exactly_what_one_boundary_for_each_name_matched():
+    """The gate check runs on every text of every D1 row; its shared boundary was moved out of the names for speed.
+    The reference is the pattern as it was; the names hold a prefix pair, regex characters and an odd first letter."""
+    gate = {"gatedsrc", "gatedsrc2", "gated", "s_k", "k-s", "a.b", "^odd", "-dash", "]b"}
+    ref = re.compile("|".join(r"(?<![a-z0-9])" + re.escape(g) + r"(?![a-z0-9])" for g in sorted(gate)), re.I)
+    a = rc.Allow({"alpha"}, gate, set())
+    rnd, glue = random.Random(24), ["", " ", "_", "-", ":", "a", "Z", "9", "\u017f", "\u212a", "\u0130", "\u00e9", "\n", "."]
+    names, seen = sorted(gate), set()
+    for _ in range(20_000):
+        g = rnd.choice(names)
+        core = rnd.choice([g, g.upper(), g[:-1], g + rnd.choice(names), g.replace("s", "\u017f").replace("k", "\u212a")])
+        x = rnd.choice(glue) + rnd.choice(glue) + core + rnd.choice(glue) + rnd.choice(glue)
+        want = ref.search(x) is not None
+        seen.add(want)
+        assert a.names_gated(x) == want, repr(x)
+    assert seen == {True, False}
+    assert not rc.Allow({"alpha"}, set(), set()).names_gated("gatedsrc")          # an empty gate names nothing
+
+
+@pytest.mark.parametrize("step", ["probe", "read-d1", "dry-run"])
+def test_a_missing_package_is_refused_before_the_first_d1_statement(env, monkeypatch, capsys, step):
+    """classify imports the registry (yaml). It did so only AFTER the whole D1 read, so `python -I` paid, then failed."""
+    tmp, fake = env
+    fake.finish()
+    local = make_local(tmp / "l.db", [srow("a:000")])
+    sent = []
+    monkeypatch.setattr(rc, "D1_QUERY", lambda *a: sent.append(a))
+    monkeypatch.setattr(rc, "load_run_locations", _REAL_LOAD_RUN_LOCATIONS)          # env plants a stand-in
+    import updater
+    monkeypatch.delattr(updater, "registry", raising=False)
+    monkeypatch.delitem(sys.modules, "updater.registry", raising=False)
+    monkeypatch.setitem(sys.modules, "yaml", None)                     # what an absent package does to an import
+    assert rc.main([step, "--out", str(tmp / "o"), "--catalogue", local, "--budget-rows", "50000"]) == 2
+    assert "cannot import 'yaml'" in _say(capsys) and sent == []
 
 
 def test_r2_l1_a_rate_limit_exceeded_is_retried_not_halved(env, monkeypatch):

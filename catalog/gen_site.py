@@ -1594,8 +1594,8 @@ def load_discontinued(path=None):
 
     WHY (2026-10-20, review of unctad_trademerchgr). Every decision in that file cites the owner's rule of
     2026-08-09: archival sources stay listed "labelled so nobody expects fresh data". This generator never read
-    the file, so the label did not exist: a relay-era archival page said "not yet wired - the data here is the
-    verified initial load" (a promise of a fetcher the file says cannot exist), and unctad_trademerchgr, once its
+    the file, so the label did not exist: a relay-era archival page said "not yet wired - the data here is
+    the first load" (a promise of a fetcher the file says cannot exist), and unctad_trademerchgr, once its
     registry entry went, would have said "weekly (not automated at the moment)". refresh_rows now prints an
     archival line for every source listed here, ahead of every other rule.
 
@@ -1697,14 +1697,15 @@ _DEFAULT = object()
 BOARD = " See the <a href=\"status.html\">Source Status board</a>."
 
 
-def refresh_rows(sid, cadence, wiring=_DEFAULT, meta=_DEFAULT, state=_DEFAULT, disc=_DEFAULT):
+def refresh_rows(sid, cadence, wiring=_DEFAULT, meta=_DEFAULT, state=_DEFAULT, disc=_DEFAULT, end=None):
     """The "Update cadence" and "Automated refresh" rows of a source page: [(label, html), ...]. Every sentence is
     one the registry, updater/discontinued.yaml or the updater state proves (AR-345):
 
       discontinued (discontinued.yaml)  "none - discontinued by the publisher"; "archival - <publisher> has
                                         discontinued this dataset. This is the final copy, and it is not updated."
                                         Checked FIRST: no other rule may promise a refresh for it.
-      paused (registry)                 "(paused)"; "paused - <reason>."
+      paused (registry)                 "(paused)"; "paused - <reason>. The data here goes up to <end>." (`end`: the last
+                                        date of the page's own temporal coverage; no sentence without one)
       wired (WIRING: the cloud daily, the heavy matrix, sec-edgar-daily)
                                         the cadence; "live - this database is on the daily update run"
       served_by: lane                   "(its own update lane)"; "refreshed by its own update lane, not the cloud
@@ -1714,7 +1715,7 @@ def refresh_rows(sid, cadence, wiring=_DEFAULT, meta=_DEFAULT, state=_DEFAULT, d
                                         run has completed without errors yet" | (state unreadable) no clause
       anything else that has run        "(not automated at the moment)"; "not on the cloud daily run or the
                                         workstation update pass - last fully completed automated run <date>" | ...
-      never attempted (state readable)  "(target - not yet automated)"; "not yet wired - the verified initial load"
+      never attempted (state readable)  "(target - not yet automated)"; "not yet updated on a schedule"
     No WIRING at all (the registry could not be read) says nothing, as before. Every refresh row links the board."""
     wiring = WIRING if wiring is _DEFAULT else wiring
     meta = REG_META if meta is _DEFAULT else meta
@@ -1730,7 +1731,11 @@ def refresh_rows(sid, cadence, wiring=_DEFAULT, meta=_DEFAULT, state=_DEFAULT, d
 
     if m.get("paused"):
         cad("paused")
-        rows.append(("Automated refresh", "<strong>paused</strong> &mdash; " + esc(m["paused"]) + "." + BOARD))
+        upto = ""
+        if end:
+            upto = (f" The data here goes up to {esc(end)}" +
+                    (f", {FORWARD_DEFAULT_LABEL} included." if str(end) > TODAY else "."))
+        rows.append(("Automated refresh", "<strong>paused</strong> &mdash; " + esc(m["paused"]) + "." + upto + BOARD))
         return rows
     wired = bool(wiring.get(sid, False)) if wiring else None
     if wired is None:
@@ -1751,7 +1756,7 @@ def refresh_rows(sid, cadence, wiring=_DEFAULT, meta=_DEFAULT, state=_DEFAULT, d
             " &mdash; no automated run has completed without errors yet" if ran else "")
     if st is not None and not ran and not done:
         cad("target &mdash; not yet automated")
-        rows.append(("Automated refresh", "not yet wired &mdash; the data here is the verified initial load." + BOARD))
+        rows.append(("Automated refresh", "not yet updated on a schedule." + BOARD))
         return rows
     if m.get("run_location") == "local":
         cad("workstation update pass")
@@ -2943,7 +2948,7 @@ def render_dataset_page(rec):
     elif rec["reservable"]:
         callout = (
             '<div class="callout open"><b>Redistributable.</b> This source is served '
-            "as canonical Parquet under the license below, with attribution and "
+            "as CSV under the license below, with attribution and "
             "provenance preserved.</div>"
         )
     else:
@@ -3044,7 +3049,7 @@ def render_dataset_page(rec):
     # Say plainly whether that cadence is running, paused, or still a target (refresh_rows: a bare
     # "Update cadence: monthly" on a database that has no updater yet reads as a promise, and "not yet
     # wired" on one that has run before, or is paused on purpose, is untrue).
-    acc_rows.extend(refresh_rows(rec["id"], rec["cadence"]))
+    acc_rows.extend(refresh_rows(rec["id"], rec["cadence"], end=None if nys else rec["cov_end"]))
     # "Update strategy" and "Storage layout" rows REMOVED 2026-11-18: the first printed an updater
     # enum ("overwrite if changed", "giant changed units") that describes our machinery, not the data;
     # the second printed internal store paths (data/clean_full/<src>/<FLOW>.parquet, checkpoint
@@ -4089,7 +4094,7 @@ async function renderApi(){
   const d=await r.json();
   const picked=d.suggested||[], ids=new Set(picked.map(s=>s.series_id)), found=d.results||[];
   const rows=picked.concat(found.filter(s=>!ids.has(s.series_id)));
-  cnt.textContent=(d.total||found.length).toLocaleString()+' series';
+  cnt.textContent=d.inside_table?d.inside_table.detail:(d.total||found.length).toLocaleString()+' series';
   // each different warning once; one that is not for the whole source names the series on this page that it is for
   const warned=new Map();
   for(const s of rows.filter(s=>s.data_warning)){
@@ -4148,6 +4153,8 @@ _INFO_CSS = """
 .wrap h2{margin-top:2rem}
 .wrap table{margin:.8rem 0 1.2rem}
 .wrap td{vertical-align:top}
+/* A code chip in the navy masthead: the light chip of the page body made its light text unreadable. */
+section[style*="background: var(--navy)"] code{background:rgba(255,255,255,.14);color:#fff}
 """
 
 
@@ -4202,7 +4209,7 @@ def render_docs(records=()):
 <h2>Reproducibility</h2>
 <p>Bundles are snapshot-pinned: a bundle manifest records the snapshot date and the exact member series, so the same request reproduces the same data. Every CSV carries its license and producer-first citation in a comment header.</p>
 <h2>The update pipeline</h2>
-<p>Sources are refreshed by a cadence-aware pipeline (daily, weekly, monthly, annual — matching each publisher's own schedule). Freshness is never fabricated: a series' date advances only when observations were actually fetched, and failures surface on the public <a href="status.html">status board</a> rather than being hidden.</p>
+<p>Sources are refreshed by a cadence-aware pipeline (daily, weekly, monthly, annual — matching each publisher's own schedule). The <a href="status.html">status board</a> shows the latest state of each database that has a recorded update run.</p>
 <p>When a publisher ends, moves, re-codes or re-bases a dataset we carry, the change and what it means for our copy are recorded on the <a href="source_changes.html">Source Changes</a> page.</p>
 <h2>Multilingual titles</h2>
 <p>Series search is available in six languages (English, Arabic, Spanish, French, Russian, Chinese) using only the sources' official translations — titles are never machine-translated.</p>

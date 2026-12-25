@@ -69,11 +69,7 @@ def _broken_path(out_dir: str) -> str:
 
 
 def load_broken(out_dir: str) -> dict:
-    try:
-        with open(_broken_path(out_dir), encoding="utf-8") as f:
-            return json.load(f)
-    except Exception:                                               # noqa: BLE001
-        return {}
+    return read_state(_broken_path(out_dir))
 
 
 def mark_broken(out_dir: str, table_id: str, status: int, reason: str) -> None:
@@ -171,6 +167,8 @@ def replace_file(tmp: str, dst: str) -> None:
     error stands."""
     for left in range(REPLACE_TRIES - 1, -1, -1):
         try:
+            with open(tmp, "rb+") as f:                      # on the disk before it takes the name (core.atomic.to_disk)
+                os.fsync(f.fileno())
             os.replace(tmp, dst)
             return
         except PermissionError:
@@ -179,9 +177,75 @@ def replace_file(tmp: str, dst: str) -> None:
             time.sleep(REPLACE_WAIT_S)
 
 
+def when_free(read, path: str):
+    """read(path), again for up to two minutes while another program has the file or the disk gives an error; then the crawler
+    stops. A file that cannot be read now is not an absent one, and not a damaged one."""
+    for left in range(REPLACE_TRIES - 1, -1, -1):
+        try:
+            return read(path)
+        except FileNotFoundError:
+            raise
+        except OSError as e:
+            if not left:
+                raise SystemExit(f"REFUSING: {path} cannot be opened ({e}) - it is not taken as empty; the next pass tries again") from e
+            time.sleep(REPLACE_WAIT_S)
+
+
+def _meta_of(path: str):
+    try:
+        return pq.read_metadata(path)
+    except (FileNotFoundError, PermissionError):
+        raise
+    except OSError:                       # pyarrow says it for some damaged files too, and for an error of the disk
+        with open(path, "rb") as f:
+            while f.read(1 << 24):
+                pass
+    try:
+        return pq.read_metadata(path)     # the disk gave every byte
+    except (FileNotFoundError, PermissionError):
+        raise
+    except OSError as e:
+        raise ValueError(f"{path} is damaged: {e}") from e
+
+
+def parquet_meta(path: str):
+    """The metadata of a parquet file. ValueError: the bytes are there and they are no whole parquet."""
+    return when_free(_meta_of, path)
+
+
+def _bytes_of(path: str) -> bytes:
+    with open(path, "rb") as f:
+        return f.read()
+
+
+def read_state(path: str, damaged_is_empty: bool = False) -> dict:
+    """A state file of this crawler; {} only when there is no such file.
+
+    WHY (2026-12-24). Every reader here took any error as {}, and the next save wrote the file with one table: one failed open
+    could lose CBS's times of all tables, the refusals and the operator's yes. So a file that is there and cannot be read stops
+    the crawler, and it stays byte for byte, so that a person can repair it.
+
+    damaged_is_empty: for a file whose loss costs one table its unfinished crawl, or a count of failures. Only for damaged
+    text: a file that cannot be opened stops the crawler in every case."""
+    try:
+        raw = when_free(_bytes_of, path)
+    except FileNotFoundError:
+        return {}
+    try:
+        d = json.loads(raw.decode("utf-8"))
+    except ValueError:                                              # UnicodeDecodeError is one too
+        d = None
+    if isinstance(d, dict):
+        return d
+    if damaged_is_empty:
+        log(f"  !! {path} is damaged - taken as empty")
+        return {}
+    raise SystemExit(f"REFUSING: {path} is damaged - nothing is crawled until a person repairs it or puts a copy back")
+
+
 def write_json(path: str, doc: dict, **kw) -> None:
     """Whole or not at all: a process that ends in the middle leaves the file of the step before. A cut checkpoint
-    cannot be read, and then the table starts again from zero; a cut list of broken tables reads as empty."""
+    cannot be read, and then the table starts again from zero; any other cut state file stops the crawler (read_state)."""
     with open(path + ".tmp", "w", encoding="utf-8") as f:
         json.dump(doc, f, **kw)
         f.flush()
@@ -207,11 +271,7 @@ def _mod_path(out_dir: str) -> str:
 
 
 def load_modified(out_dir: str) -> dict:
-    try:
-        with open(_mod_path(out_dir), encoding="utf-8") as f:
-            return json.load(f)
-    except Exception:
-        return {}
+    return read_state(_mod_path(out_dir))
 
 
 def record_modified(out_dir: str, table_id: str, modified: str) -> None:
@@ -227,81 +287,44 @@ def record_modified(out_dir: str, table_id: str, modified: str) -> None:
     if m.get(table_id) == modified:
         return
     m[table_id] = modified
-    tmp = _mod_path(out_dir) + ".tmp"
-    with open(tmp, "w", encoding="utf-8") as f:
-        json.dump(m, f, indent=0, sort_keys=True)
-    replace_file(tmp, _mod_path(out_dir))
+    write_json(_mod_path(out_dir), m, indent=0, sort_keys=True)
 
 
 def note_deferred_repull(out_dir: str, table_id: str, modified: str, rows: int) -> None:
     """Record a revision we are NOT acting on, so it is visible rather than forgotten."""
-    p = os.path.join(out_dir, DEFERRED_FILE)
-    try:
-        with open(p, encoding="utf-8") as f:
-            d = json.load(f)
-    except Exception:
-        d = {}
+    d = _load_registry(out_dir, DEFERRED_FILE)
     if d.get(table_id, {}).get("upstream_modified") == modified:
         return
     d[table_id] = {"upstream_modified": modified, "rows": rows,
                    "ceiling": REPULL_MAX_ROWS,
                    "noted": dt.datetime.now().isoformat(timespec="seconds")}
-    tmp = p + ".tmp"
-    with open(tmp, "w", encoding="utf-8") as f:
-        json.dump(d, f, indent=1, sort_keys=True)
-    replace_file(tmp, p)
+    write_json(os.path.join(out_dir, DEFERRED_FILE), d, indent=1, sort_keys=True)
 
 
 def _note_vintage(out_dir: str, fname: str, table_id: str, modified: str, extra: dict) -> None:
-    p = os.path.join(out_dir, fname)
-    try:
-        with open(p, encoding="utf-8") as f:
-            d = json.load(f)
-    except Exception:
-        d = {}
+    d = _load_registry(out_dir, fname)
     d[table_id] = {"upstream_modified": modified, "noted": dt.datetime.now().isoformat(timespec="seconds"), **extra}
-    tmp = p + ".tmp"
-    with open(tmp, "w", encoding="utf-8") as f:
-        json.dump(d, f, indent=1, sort_keys=True)
-    replace_file(tmp, p)
+    write_json(os.path.join(out_dir, fname), d, indent=1, sort_keys=True)
 
 
 def load_accepts(out_dir: str) -> dict:
     """{tid: {"vintage": <CBS stamp the operator saw refused>, "refused_rows": n}} (R600: a
     vintage-less yes was spent on a later, smaller re-pull the operator never saw)."""
-    try:
-        with open(os.path.join(out_dir, ACCEPT_FILE), encoding="utf-8") as f:
-            d = json.load(f)
-        return d if isinstance(d, dict) else {}
-    except Exception:
-        return {}
+    return _load_registry(out_dir, ACCEPT_FILE)
 
 
 def _write_accepts(out_dir: str, d: dict) -> None:
-    p = os.path.join(out_dir, ACCEPT_FILE)
-    tmp = p + ".tmp"
-    with open(tmp, "w", encoding="utf-8") as f:
-        json.dump(d, f, indent=1, sort_keys=True)
-    replace_file(tmp, p)
+    write_json(os.path.join(out_dir, ACCEPT_FILE), d, indent=1, sort_keys=True)
 
 
 def load_repull_requests(out_dir: str) -> dict:
     """{tid: {"reason": ..., "requested": ...}} - tables the operator asked to re-pull although
     CBS has not revised them. See record_repull_requests."""
-    try:
-        with open(os.path.join(out_dir, REPULL_REQUEST_FILE), encoding="utf-8") as f:
-            d = json.load(f)
-        return d if isinstance(d, dict) else {}
-    except Exception:
-        return {}
+    return _load_registry(out_dir, REPULL_REQUEST_FILE)
 
 
 def _write_repull_requests(out_dir: str, d: dict) -> None:
-    p = os.path.join(out_dir, REPULL_REQUEST_FILE)
-    tmp = p + ".tmp"
-    with open(tmp, "w", encoding="utf-8") as f:
-        json.dump(d, f, indent=1, sort_keys=True)
-    replace_file(tmp, p)
+    write_json(os.path.join(out_dir, REPULL_REQUEST_FILE), d, indent=1, sort_keys=True)
 
 
 def record_repull_requests(out_dir: str, tids, reason: str) -> None:
@@ -360,11 +383,7 @@ def close_repull_request(out_dir: str, table_id: str, why: str) -> None:
 def record_accepts(out_dir: str, tids) -> None:
     """Record the operator's yes AGAINST the refusal it answers: the vintage and row count in
     `_repull_refused.json`. A tid with no refusal on record gets nothing (logged)."""
-    try:
-        with open(os.path.join(out_dir, REFUSED_FILE), encoding="utf-8") as f:
-            refused = json.load(f)
-    except Exception:
-        refused = {}
+    refused = _load_registry(out_dir, REFUSED_FILE)
     cur = load_accepts(out_dir)
     for tid in tids:
         r = refused.get(tid)
@@ -406,17 +425,9 @@ def drop_accept(out_dir: str, table_id: str, why: str) -> None:
 
 
 def _bump_counter(out_dir: str, fname: str, table_id: str) -> int:
-    p = os.path.join(out_dir, fname)
-    try:
-        with open(p, encoding="utf-8") as f:
-            d = json.load(f)
-    except Exception:
-        d = {}
+    d = read_state(os.path.join(out_dir, fname), damaged_is_empty=True)
     d[table_id] = int(d.get(table_id, 0)) + 1
-    tmp = p + ".tmp"
-    with open(tmp, "w", encoding="utf-8") as f:
-        json.dump(d, f, indent=1, sort_keys=True)
-    replace_file(tmp, p)
+    write_json(os.path.join(out_dir, fname), d, indent=1, sort_keys=True)
     return d[table_id]
 
 
@@ -429,18 +440,10 @@ def _own_start_time() -> float:
 
 
 def _reset_counter(out_dir: str, fname: str, table_id: str) -> None:
-    p = os.path.join(out_dir, fname)
-    try:
-        with open(p, encoding="utf-8") as f:
-            d = json.load(f)
-    except Exception:
-        return
+    d = read_state(os.path.join(out_dir, fname), damaged_is_empty=True)
     if table_id in d:
         del d[table_id]
-        tmp = p + ".tmp"
-        with open(tmp, "w", encoding="utf-8") as f:
-            json.dump(d, f, indent=1, sort_keys=True)
-        replace_file(tmp, p)
+        write_json(os.path.join(out_dir, fname), d, indent=1, sort_keys=True)
 
 
 def _pid_alive(pid: int) -> bool:
@@ -467,8 +470,7 @@ def state_recently_touched(out_dir: str, table_id: str) -> bool:
 def marker_pid_alive(out_dir: str, table_id: str) -> bool:
     """The marker names a pid that is running (start time NOT checked - see marker_owner_alive)."""
     try:
-        with open(_repull_marker(out_dir, table_id), encoding="utf-8") as f:
-            pid = int(json.load(f).get("pid", 0))
+        pid = int(read_state(_repull_marker(out_dir, table_id), damaged_is_empty=True).get("pid", 0))
     except Exception:
         return False
     return pid > 0 and pid != os.getpid() and _pid_alive(pid)
@@ -478,8 +480,7 @@ def marker_owner_alive(out_dir: str, table_id: str) -> bool:
     """True when the re-pull marker names a pid that is still running (an in-flight run - possibly
     an operator's --accept-shrink run - whose checkpoint and parts must not be touched, R598)."""
     try:
-        with open(_repull_marker(out_dir, table_id), encoding="utf-8") as f:
-            d = json.load(f)
+        d = read_state(_repull_marker(out_dir, table_id), damaged_is_empty=True)
         pid = int(d.get("pid", 0))
         started = float(d.get("pid_started", 0) or 0)
     except Exception:
@@ -497,18 +498,10 @@ def marker_owner_alive(out_dir: str, table_id: str) -> bool:
 
 def _clear_vintage(out_dir: str, fname: str, table_id: str) -> None:
     """Remove a table's entry from a registry (after a replacement, or an accepted shrink)."""
-    p = os.path.join(out_dir, fname)
-    try:
-        with open(p, encoding="utf-8") as f:
-            d = json.load(f)
-    except Exception:
-        return
+    d = _load_registry(out_dir, fname)
     if table_id in d:
         del d[table_id]
-        tmp = p + ".tmp"
-        with open(tmp, "w", encoding="utf-8") as f:
-            json.dump(d, f, indent=1, sort_keys=True)
-        replace_file(tmp, p)
+        write_json(os.path.join(out_dir, fname), d, indent=1, sort_keys=True)
 
 
 def sweep_markers(out_dir: str, catalogue_ids) -> None:
@@ -533,11 +526,7 @@ def registry_summary(out_dir: str) -> None:
     passes, so an end-only summary rarely prints)."""
     for fname, label in ((DEFERRED_FILE, "deferred (over the re-pull ceiling)"),
                          (ZERO_FILE, "zero-result re-pulls"), (REFUSED_FILE, "floor-refused / undatable re-pulls")):
-        try:
-            with open(os.path.join(out_dir, fname), encoding="utf-8") as f:
-                reg = json.load(f)
-        except Exception:
-            continue
+        reg = _load_registry(out_dir, fname)
         if reg:
             oldest = min(v.get("noted", "") for v in reg.values())
             log(f"  registry {fname}: {len(reg)} table(s) {label}, oldest noted {oldest} - "
@@ -563,11 +552,7 @@ def registry_summary(out_dir: str) -> None:
 
 
 def _vintage_noted(out_dir: str, fname: str, table_id: str, modified: str) -> bool:
-    try:
-        with open(os.path.join(out_dir, fname), encoding="utf-8") as f:
-            return json.load(f).get(table_id, {}).get("upstream_modified") == modified
-    except Exception:
-        return False
+    return _load_registry(out_dir, fname).get(table_id, {}).get("upstream_modified") == modified
 
 
 def repull_verdict(out_dir: str, table_id: str, modified: str, out_path: str, rows: int):
@@ -624,12 +609,7 @@ def repull_verdict(out_dir: str, table_id: str, modified: str, out_path: str, ro
 
 
 def _load_registry(out_dir: str, fname: str) -> dict:
-    try:
-        with open(os.path.join(out_dir, fname), encoding="utf-8") as f:
-            d = json.load(f)
-        return d if isinstance(d, dict) else {}
-    except Exception:                                               # noqa: BLE001
-        return {}
+    return read_state(os.path.join(out_dir, fname))
 
 
 RELEASE_MARGIN = dt.timedelta(minutes=30)
@@ -747,19 +727,13 @@ def repull_in_flight(out_dir: str, table_id: str) -> str:
     livelock of R453 rebuilt in new code. The marker lets the next run recognise its own
     unfinished work and resume it.
     """
-    try:
-        with open(_repull_marker(out_dir, table_id), encoding="utf-8") as f:
-            return json.load(f).get("target") or ""
-    except Exception:
-        return ""
+    return read_state(_repull_marker(out_dir, table_id), damaged_is_empty=True).get("target") or ""
 
 
 def begin_repull(out_dir: str, table_id: str, modified: str) -> None:
-    tmp = _repull_marker(out_dir, table_id) + ".tmp"
-    with open(tmp, "w", encoding="utf-8") as f:
-        json.dump({"target": modified, "pid": os.getpid(), "pid_started": _own_start_time(),   # the owner (R598/R600)
-                   "started": dt.datetime.now().isoformat(timespec="seconds")}, f)
-    replace_file(tmp, _repull_marker(out_dir, table_id))
+    write_json(_repull_marker(out_dir, table_id),
+               {"target": modified, "pid": os.getpid(), "pid_started": _own_start_time(),       # the owner (R598/R600)
+                "started": dt.datetime.now().isoformat(timespec="seconds")})
 
 
 def end_repull(out_dir: str, table_id: str) -> None:
@@ -1426,7 +1400,7 @@ def _plain_list() -> dict:
 def held_plain_family(path: str) -> str:
     """The family without a mark that a held file names, or ''."""
     try:
-        return ((pq.read_metadata(path).metadata or {}).get(b"cbs_plain_period") or b"").decode("ascii", "replace")
+        return ((parquet_meta(path).metadata or {}).get(b"cbs_plain_period") or b"").decode("ascii", "replace")
     except Exception:                                             # noqa: BLE001 - no file, or an unreadable one
         return ""
 
@@ -1952,6 +1926,13 @@ def ingest_table(table_id: str, title: str, out_dir: str, modified: str = "", bi
         if verdict is None:
             log(f"  skip {table_id} ({n:,} rows)")
             record_modified(out_dir, table_id, modified)
+            aim, now = stamp_time(repull_in_flight(out_dir, table_id)), stamp_time(modified)
+            if aim and now and aim <= now and not (marker_owner_alive(out_dir, table_id) or state_recently_touched(out_dir, table_id)):
+                # A process that ended between the stamp and the end of the marker: the publish tool would skip the table for ever.
+                # A marker for a newer version than CBS's list says now (or a list without a time) is unfinished work: it stays.
+                end_repull(out_dir, table_id)
+                clear_partials(out_dir, table_id)
+                log(f"  {table_id}: a re-pull marker of an ended process is taken away - the held version is CBS's version")
             return n
         if verdict == "TOO_BIG" and big_ok and n <= BIG_REPULL_MAX_ROWS:
             verdict = "an older vintage (big lane)"
@@ -2115,8 +2096,7 @@ def ingest_table(table_id: str, title: str, out_dir: str, modified: str = "", bi
     # offset continues exactly where the flushed parts left off.
     if os.path.exists(ckpt_path):
         try:
-            with open(ckpt_path) as f:
-                ck = json.load(f)
+            ck = read_state(ckpt_path, damaged_is_empty=True)
             if ck.get("rule") != DATE_RULE:
                 if class_year or _rule_touches(period_titles, table_id):
                     log(f"  {table_id}: the checkpoint is of date rule {ck.get('rule')!r}, now {DATE_RULE!r} - the table "
@@ -2128,7 +2108,7 @@ def ingest_table(table_id: str, title: str, out_dir: str, modified: str = "", bi
             # Validate every part is a READABLE parquet, not just present —
             # a reboot can leave the in-progress part truncated/0-byte.
             for i in range(int(ck.get("parts", 0))):
-                pq.read_metadata(part_path(i))  # raises if missing or corrupt
+                parquet_meta(part_path(i))  # raises if missing or corrupt
             skip, parts, written = int(ck["skip"]), int(ck["parts"]), int(ck["written"])
             pidx = int(ck.get("pidx", 0))
             ckpt_part_val, first = ck.get("part_val"), ck.get("first")
@@ -2489,10 +2469,7 @@ def ingest_table(table_id: str, title: str, out_dir: str, modified: str = "", bi
     # than REPLACE_FLOOR of the served rows is refused, recorded, and the old file kept - the
     # cause (a parser change, a partial upstream response) is for a person to look at.
     if os.path.exists(out_path) and repull_in_flight(out_dir, table_id):
-        try:
-            old_n = pq.read_metadata(out_path).num_rows
-        except Exception:                                               # noqa: BLE001
-            old_n = 0
+        old_n = parquet_meta(out_path).num_rows      # an error here ends the pass: as 0 rows it would let any fraction through
         new_n = pq.read_metadata(tmp_path).num_rows
         log(f"  {table_id}: replacing {old_n:,} served rows with {new_n:,} "
             f"({(new_n / old_n if old_n else 0):.1%}; discards={discards_since(discards_before)})")
@@ -2629,6 +2606,8 @@ def main():
     if accept_only and not only_ids:
         log("accept recorded; the guard's crawler will act on it - not starting a second crawler (R600)")
         return
+    for name in (MODIFIED_FILE, BROKEN_FILE, DEFERRED_FILE, ZERO_FILE, REFUSED_FILE, ACCEPT_FILE, REPULL_REQUEST_FILE, BIG_DONE_FILE):
+        _load_registry(OUT, name)              # a damaged one stops the pass before the first request
     registry_summary(OUT)
     started_utc = dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds")
     log("Fetching CBS Netherlands table catalog...")

@@ -57,6 +57,8 @@ from lxml import etree
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))   # derived, never hardcoded
 RAW = os.path.join(ROOT, "data", "raw", "fed_board")
+sys.path.insert(0, ROOT)
+from core.atomic import replacing, to_disk  # noqa: E402
 OUT = os.path.join(ROOT, "data", "clean_full", "fed_board")
 OUTPUT_URL = "https://www.federalreserve.gov/datadownload/Output.aspx"
 DDP_HOME = "https://www.federalreserve.gov/datadownload/"
@@ -275,7 +277,9 @@ def _rewrite_sorted(obs_path: str) -> None:
     WHY THIS CANNOT CHANGE A SERVED BYTE. native_to_tidy re-sorts every series by (series_id,
     obs_date) (econdl/_resolve.py), so the file's row order can only show through the tie order of
     duplicate (key, date) rows. Those exist only as cross-listed copies in G17 and H6 and hold
-    identical values (AR-458 J2), and the sort is stable. Measured on copies of all 18 releases: 0 of
+    identical values (AR-458 J2), and the sort is stable. (Since 2026-12-24 the resolver gives one row for
+    each date and refuses copies with different values. The store keeps every copy: `dataset` says where the
+    Fed lists the series.) Measured on copies of all 18 releases: 0 of
     54,156 resolver CSVs differ (DESIGN_v2 K4, AR-458 r2 L2).
 
     WHY PYARROW AND NEVER DUCKDB (R1845). A DuckDB `COPY ... ORDER BY` of the same files turned -0.0
@@ -299,6 +303,7 @@ def _rewrite_sorted(obs_path: str) -> None:
     tmp = f"{obs_path}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp"
     try:
         pq.write_table(tbl, tmp, compression="zstd", row_group_size=SORTED_ROW_GROUP)
+        to_disk(tmp)
         os.replace(tmp, obs_path)
     except BaseException:
         try:
@@ -328,6 +333,19 @@ def _is_fence(e: BaseException) -> bool:
 def ingest_release(rel: str, zip_path: str):
     """Stream-parse a release ZIP into <REL>.parquet (+ <REL>__series.parquet).
 
+    Both take the place of the old files when they are whole, the series file first. A release with no
+    observation leaves the old files as they were. Returns the stats of _parse_release."""
+    with replacing(os.path.join(OUT, rel + ".parquet")) as obs_tmp, \
+            replacing(os.path.join(OUT, rel + "__series.parquet")) as meta_tmp:
+        stats = _parse_release(rel, zip_path, obs_tmp, meta_tmp)
+        if not stats["n_obs"] and os.path.exists(os.path.join(OUT, rel + ".parquet")) and os.path.exists(meta_tmp):
+            os.remove(meta_tmp)                 # the old file stays, and its series file with it
+    return stats
+
+
+def _parse_release(rel: str, zip_path: str, obs_path: str, meta_path: str):
+    """The parse of ingest_release.
+
     Returns a dict of stats. Memory stays bounded: we iterparse the data XML and
     clear each <Series> after writing its rows; observation rows flush to the
     Parquet writer in BATCH-sized row groups. The finished file is then rewritten
@@ -335,14 +353,11 @@ def ingest_release(rel: str, zip_path: str):
     measured 2026-11-08 on the desktop: Z1 alone 6.0 s, all 18 releases 11.5 s with a peak working
     set of 1,271 MB).
     """
-    with zipfile.ZipFile(zip_path) as z:
+    with zipfile.ZipFile(zip_path) as z, pq.ParquetWriter(obs_path, OBS_SCHEMA, compression="zstd") as writer:
         data_name = [n for n in z.namelist() if n.lower().endswith("_data.xml")][0]
         # Stream the (possibly 590 MB) XML straight from the zip without holding the
         # decompressed bytes in a Python object longer than necessary.
         xml_stream = z.open(data_name, "r")
-
-        obs_path = os.path.join(OUT, rel + ".parquet")
-        writer = pq.ParquetWriter(obs_path, OBS_SCHEMA, compression="zstd")
 
         ds_b, key_b, date_b, val_b, st_b = [], [], [], [], []
         meta_rows = []
@@ -457,7 +472,6 @@ def ingest_release(rel: str, zip_path: str):
                   flush=True)
 
     # write the metadata sidecar (one row per series)
-    meta_path = os.path.join(OUT, rel + "__series.parquet")
     if meta_rows:
         mtbl = pa.Table.from_pylist(meta_rows, schema=META_SCHEMA)
         pq.write_table(mtbl, meta_path, compression="zstd")

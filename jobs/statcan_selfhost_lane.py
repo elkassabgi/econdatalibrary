@@ -335,7 +335,7 @@ def _yield_wait(pid: str, c: dict, progress, now: dt.datetime, why: str) -> str:
 def _serve_owed_under_writer_lock(pid, c, debt, smap, put, progress, now):
     """SEAM 1: the lane's serve_owed_cube, inside core.catalog_path.writer_lock(), taken here and let go when the
     cube's serve returns (serve_cube joins its PUT queue before returning, so every PUT of the cube is inside).
-    Only "held elsewhere" (CutoverRefused from the lock itself) is a wait; any other failure to take the lock is
+    Only "held elsewhere" (WriterLockHeld from the lock itself) is a wait; any other failure to take the lock is
     BLOCKED (design review C4): the lane-wide hold goes into the state (run() saves it after this returns), the rest
     of this run tries the lock no more, and iteration() publishes BLOCKED and holds run() until the next grid point
     (code review F2). run() ignores what this returns."""
@@ -356,7 +356,7 @@ def _serve_owed_under_writer_lock(pid, c, debt, smap, put, progress, now):
     stack = contextlib.ExitStack()
     try:
         stack.enter_context(catalog_path.writer_lock())
-    except cutover.CutoverRefused as e:                              # held by another process: a wait
+    except cutover.WriterLockHeld as e:                              # held by another process: a wait
         stack.close()
         _clear_lock_hold(progress.st)                                # the lock could be judged
         return _lock_wait(pid, c, progress, now, f"held elsewhere: {e}")

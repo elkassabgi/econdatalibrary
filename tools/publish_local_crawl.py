@@ -58,10 +58,11 @@ so until T0 a NEW table is stored and in the local catalogue, but no user can fi
 the old one in public. The ids wait in catalogue_owed.txt, and the mail says how many tables wait.
 
 BEFORE THE FIRST UPLOAD a person does three things; until then --apply refuses, and a round says why in the mail:
-  * the limit of changed values: take it from a full dry run, set MAX_CHANGED and LIMIT_MEASURED here, by a reviewed commit;
+  * the limit of changed values: take it from a full dry run, set MAX_CHANGED and the source's line in LIMIT_MEASURED, by a reviewed commit;
   * <work>/<source>/never_publish.txt: one table and the reason per line (an empty file = none). Such a table is never
     uploaded and never listed in the catalogue, by nobody. A missing file stops the uploads: it could be a lost one;
-  * <work>/ENABLED.
+  * <work>/ENABLED: each --apply asks for it, by hand too. While it exists, the round starts by itself after a pass; so for a
+    first upload by hand make it just before the run and take it away after it. --rollback works without it.
 A table that was in the catalogue and is not there now was taken out by somebody: it is not new, it waits for a person.
 
 TIME. --max-hours is for the whole run, all sources together, waiting included. Between two tables, and between two files of
@@ -127,12 +128,15 @@ MADE_UP_LIST = os.path.join(ROOT, "tools", "cbs_x_code_tables.json")
 REASONS = ("lost_rows", "more_empty", "null_keys_or_dates", "mostly_empty", "impossible_dates",
            "served_is_newer", "changed_values")
 # A table where a larger share of the served values has another value now waits for a person: a parser fault, a shifted
-# period and a rebased index all look like that. PROVISIONAL: no local file could be read on 2026-12-23. Every dry run prints
-# the measured shares ("changed share"); set the limits from those of the first full dry run.
+# period and a rebased index all look like that. Measured on cbs_nl, 2026-12-24, files on this computer against the served ones
+# of August: of 929 compared tables, 471 had no changed value; the share of changed values was at most 0.10 in 90% and at most 0.21
+# in 95% of the tables. 46 tables were over this limit, 25 of them without a lost row. Each dry run prints the shares ("changed
+# share"); a source without its own measured line below is not uploaded.
 MAX_CHANGED = 0.20
 MIN_CHANGED = 100                   # a small table may change more: up to this many values,
 SMALL_SHARE = 0.50                  # ... but never more than this share (see change_limit)
-LIMIT_MEASURED = ""                 # the date and the output file of that dry run. While it is empty, --apply is refused
+LIMIT_MEASURED = {                  # {source: the dry run that shows that the limit fits it}. Without its line --apply is refused
+    "cbs_nl": "dry run of 2026-12-24 16:47Z: 967 of its 999 tables were handled at 18:52Z, 929 of them compared"}
 YEAR_TO_DATE = "period_span=year-to-date"     # jobs/ingest_cbs_nl.py YEAR_TO_DATE: the running year, another value every month
 CSV_RULE_KEY = "date-rule"          # the crawler's date rule in the metadata of the CSV that users get
 QUIET_FILE = r"F:\work\econ_finish\QUIET_PYTHON"             # its presence asks every program of this workstation to wait
@@ -618,7 +622,8 @@ class Publisher:
     def publisher_stamp(self, tid: str) -> str | None:
         """The publisher's own date of the version that the crawler holds (cbs_nl: Modified in _modified.json)."""
         if self.stamps is None:                                       # read once: the crawler replaces this file often
-            self.stamps = read_json(os.path.join(self.folder, "_modified.json"))
+            from jobs.ingest_cbs_nl import read_state                 # noqa: PLC0415 - unreadable is not empty: before_release would be quiet
+            self.stamps = read_state(os.path.join(self.folder, "_modified.json"))
         return self.stamps.get(tid)
 
     def before_release(self, stamp: str | None, written: float, rows: int, rule: str) -> str:
@@ -1100,10 +1105,10 @@ def switched_off(a, work: str, cut: bool) -> str:
             Hours(HOURS_FILE)
         except Exception as e:                                        # noqa: BLE001 - it would hold the lock at a wrong hour
             return f"no usable hours of the passes in configs/desktop_passes.json ({type(e).__name__}: {str(e)[:120]})"
-    if a.round and not os.path.exists(os.path.join(a.work, "ENABLED")):
+    if not os.path.exists(os.path.join(a.work, "ENABLED")):
         return "no ENABLED file"
-    if not LIMIT_MEASURED:
-        return "the limit of changed values is not measured (LIMIT_MEASURED)"
+    if not LIMIT_MEASURED.get(a.source):
+        return f"the limit of changed values is not measured for {a.source} (LIMIT_MEASURED)"
     if not os.path.exists(os.path.join(work, "never_publish.txt")):
         return f"no never_publish.txt for {a.source} (an empty file = no such table)"
     return ""
@@ -1272,7 +1277,7 @@ class Gate:
                     session = catalog_path.writer_lock()
                     session.__enter__()
                     break
-                except cutover.CutoverRefused:
+                except cutover.WriterLockHeld:                        # any other refusal is final: the next line
                     why, session = "another program holds the writer lock", None
                 except (OSError, RuntimeError, sqlite3.Error) as e:   # nothing is written yet, so no table FAILED
                     raise NotNow(f"ATTENTION the writer lock could not be taken: {type(e).__name__}: {str(e)[:200]}") from None

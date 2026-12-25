@@ -43,9 +43,9 @@ matched list that is still too long is cut. That cut is a debt: cursor_cap_hit m
 re-derive.
 
 ONLY THE SERIES THAT CHANGED (2026-12-23). Each new file restates the whole history, and PET alone has 93,159 ids
-(registry.yaml, catalog_scope), so each new PET file booked that debt. Now the file before it is kept until the new one
-is written, and the two are compared series by series (_differs): a revised, a new and a removed row each count, also
-when the last date stays the same. The comparison is used only when the CSVs are known to follow the old file
+(registry.yaml, catalog_scope), so each new PET file booked that debt. Now the new file is completed under another name
+while the stored one stays in place, and the two are compared series by series (_differs): a revised, a new and a
+removed row each count, also when the last date stays the same. The comparison is used only when the CSVs are known to follow the old file
 (CSV_DONE in the sidecar). In every other case - first pass with this code, a pass that died during the replacement, an
 old file that is not the stored one, a comparison that failed - all series of the dataset are reported, as before.
 jobs/ingest_eia.py run by hand replaces files too, and calls replaced_by_hand first.
@@ -62,6 +62,7 @@ from ..base import Result
 from ._common import CURSOR_CAP, Deadline, Tally, cursors_from_parquet
 from . import _csv_pending
 from ._csv_pending import CsvPending, csvs_wait
+from ._state_file import load_state
 from jobs import ingest_eia as ig     # manifest + the production downloader and parser
 
 SOURCE = "eia"
@@ -113,13 +114,10 @@ def current_vintage(unit):
 
 
 def _load(out_dir) -> dict:
-    raw = blob.read_bytes(os.path.join(out_dir, SIDECAR))
-    if not raw:
-        return {}
-    try:
-        return json.loads(raw.decode("utf-8"))
-    except (ValueError, UnicodeDecodeError):
-        return {}
+    return load_state(out_dir, SIDECAR, SOURCE,
+                      "do not delete this file: put an older copy back. Without it a left-over .parquet.old file goes "
+                      "back over the newer file until the download is done; {} is right only when no such file is in the "
+                      "folder, and then every dataset is loaded again")
 
 
 def _save(out_dir, data) -> None:
@@ -188,6 +186,7 @@ def _differs(old_path, new_path) -> set:
             f"SELECT coalesce(a.series_id, b.series_id) FROM ({one}) a FULL JOIN ({one}) b ON a.series_id = b.series_id "
             "WHERE a.n IS DISTINCT FROM b.n OR a.h IS DISTINCT FROM b.h", [old_path, new_path]).fetchall()}
     finally:
+        con.interrupt()
         con.close()
 
 
@@ -204,22 +203,7 @@ def replaced_by_hand(key) -> None:
     out_dir = config.source_dir(SOURCE)
     sidecar = _load(out_dir)
     pending = CsvPending(out_dir, SOURCE, sidecar, lambda: _save(out_dir, sidecar)).load()
-    data_path = os.path.join(out_dir, _safe(key) + ".parquet")
-    if os.path.exists(data_path + ".old"):                   # without the marks a later pass would put it back
-        if key in pending.parts or key in sidecar.get(CSV_DONE, {}):
-            os.remove(data_path + ".old")                    # its delete failed; if it fails again, this run stops here
-        else:
-            os.replace(data_path + ".old", data_path)        # a killed pass: this one is the whole file
     _csvs_unknown(key, pending)
-
-
-def _put_back(old_path, data_path) -> None:
-    """The new file could not be written: the store keeps the old one."""
-    try:
-        os.replace(old_path, data_path)
-    except OSError as e:
-        print(f"[eia] {os.path.basename(data_path)}: the old file could not be put back ({e!r}); it is in {old_path}",
-              flush=True)
 
 
 def _owed_before(key, pending, sidecar) -> "dict | None":
@@ -231,10 +215,10 @@ def _owed_before(key, pending, sidecar) -> "dict | None":
     return {} if key in done and done[key] == sidecar.get(key) else None
 
 
-def _compared(key, old_path, new_path, owed) -> "dict | None":
+def _compared(key, stored_path, new_path, owed) -> "dict | None":
     """{"ids": the changed catalogue ids and those in `owed`, "unserved": number}, or None: report every series."""
     try:
-        served, changed = _served(), _differs(old_path, new_path)
+        served, changed = _served(), _differs(stored_path, new_path)
         ids, unserved = _ids_of(new_path, served, changed)
         if not served or ids is None:
             return None
@@ -289,13 +273,13 @@ def update(unit, since) -> Result:
     os.makedirs(ig.RAW, exist_ok=True)
     os.makedirs(ig.META, exist_ok=True)
 
+    sidecar = _load(out_dir)
     ds = _manifest()
     if not ds:
         raise TransientError("eia: bulk manifest unreachable")
 
     def path_of(key):
         return os.path.join(out_dir, _safe(key) + ".parquet")
-    sidecar = _load(out_dir)
     pending = CsvPending(out_dir, SOURCE, sidecar, lambda: _save(out_dir, sidecar), path_of)
 
     def settle(parts):
@@ -314,9 +298,6 @@ def update(unit, since) -> Result:
         stamp = meta.get("last_updated") or ""
         safe = _safe(key)
         data_path = path_of(key)
-        old_path = data_path + ".old"
-        if os.path.exists(old_path) and key not in pending.parts and key not in sidecar.get(CSV_DONE, {}):
-            _put_back(old_path, data_path)                   # a pass was killed while it wrote: its file is only a part
 
         if stamp and pending.held(key) == stamp and blob.exists(data_path):
             unchanged += 1
@@ -331,7 +312,7 @@ def update(unit, since) -> Result:
             continue
 
         zip_path = os.path.join(ig.RAW, safe + ".zip")
-        aside, stats = False, None
+        stats = None
         info = None                                          # None: every series of the dataset is reported
         try:
             if not ig.download(url, zip_path):
@@ -340,25 +321,23 @@ def update(unit, since) -> Result:
             owed = _owed_before(key, pending, sidecar)
             if owed is not None and _csv_pending.not_the_stored_file(data_path):
                 owed = None
-            _csvs_unknown(key, pending)
-            if os.path.exists(data_path):
-                os.replace(data_path, old_path)
-                aside = True
-            stats = ig.write_dataset(key, zip_path)
-            if owed is not None and os.path.exists(data_path):
-                info = _compared(key, old_path, data_path, owed)
+
+            def complete(new_path):
+                """The new file is whole and the stored one is still served. The marks go last, just before the replace:
+                a pass that breaks or dies earlier has changed nothing."""
+                nonlocal info
+                if owed is not None:                         # then the stored file is there: not_the_stored_file() == ""
+                    info = _compared(key, data_path, new_path, owed)
+                _csvs_unknown(key, pending)
+            stats = ig.write_dataset(key, zip_path, before_replace=complete)
         except Exception:                                    # noqa: BLE001
             tally.transient_unit(key)
             continue
         finally:
-            written = bool((stats or {}).get("n_obs"))
-            if aside and not written:
-                _put_back(old_path, data_path)
-            for p in (zip_path, old_path) if written else (zip_path,):     # no stale zip may satisfy a later run
-                try:
-                    os.remove(p)
-                except OSError:
-                    pass
+            try:
+                os.remove(zip_path)                          # no stale zip may satisfy a later run
+            except OSError:
+                pass
 
         # write_dataset returns n_obs / n_series / n_categories — READ from its actual return,
         # not guessed. A wrong key here is not cosmetic: n_rows 0 means tally.added stays 0,
@@ -366,7 +345,7 @@ def update(unit, since) -> Result:
         # so a dataset would publish 119,105 rows and its CSVs would never be derived. That is
         # R174 arriving from a different direction, and the first smoke run hit it exactly.
         n_rows = int((stats or {}).get("n_obs") or 0)
-        if not n_rows:
+        if not n_rows:              # a file at data_path is then the older one: write_dataset leaves it as it was
             # Downloaded fine, wrote nothing — a real break. Stamp NOT recorded.
             tally.structural_unit(f"{key}: bulk zip parsed to 0 rows")
             continue

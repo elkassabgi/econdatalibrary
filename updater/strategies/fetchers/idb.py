@@ -32,6 +32,7 @@ from ... import config, blob, merge
 from ...errors import TransientError, DefinitiveError
 from ..base import Result
 from ._common import Deadline, Tally, finalize
+from ._state_file import load_state
 from jobs import ingest_idb as ig   # reuse CKAN client + THE row->long key builder
 
 # MAX_PER_RUN already bounds how MANY resources a run touches, but not how LONG they
@@ -87,13 +88,7 @@ def current_vintage(unit) -> str | None:
 
 
 def _load_sidecar(out_dir) -> dict:
-    raw = blob.read_bytes(os.path.join(out_dir, SIDECAR))
-    if not raw:
-        return {}
-    try:
-        return json.loads(raw.decode("utf-8"))
-    except (ValueError, UnicodeDecodeError):
-        return {}
+    return load_state(out_dir, SIDECAR, SOURCE)
 
 
 def _save_sidecar(out_dir, data) -> None:
@@ -105,8 +100,8 @@ def update(unit, since) -> Result:
     out_dir = config.source_dir(SOURCE)
     os.makedirs(out_dir, exist_ok=True)
 
-    resources = _manifest(raise_transient=True)
     sidecar = _load_sidecar(out_dir)
+    resources = _manifest(raise_transient=True)
 
     todo = []
     for slug, res in resources:
@@ -147,6 +142,10 @@ def update(unit, since) -> Result:
         r0 = j0.get("result", {})
         total = r0.get("total", 0)
         fields = r0.get("fields", [])
+        path = os.path.join(out_dir, f"{slug}__{rid[:8]}.parquet")
+        if not total and blob.exists(path):
+            tally.answered_empty(f"{slug}/{rid[:8]}: no rows", True)      # vintage not advanced: asked again
+            continue
         if not total or total > ig.MAX_RESOURCE_ROWS:
             # LABELLED, and the reason distinguished: over-cap is a policy exclusion, not an
             # empty resource, and the tally counts both under `empty` with nothing to
@@ -165,8 +164,10 @@ def update(unit, since) -> Result:
 
         keys, dates, vals = ig.rows_to_long(rows, slug, rname, fields)
         if not vals:
-            tally.empty_unit(f"{slug}/{rid[:8]}: no date+value pattern in {len(rows)} rows")
-            sidecar[rid] = lm
+            stored = blob.exists(path)
+            tally.answered_empty(f"{slug}/{rid[:8]}: no date+value pattern in {len(rows)} rows", stored)
+            if not stored:
+                sidecar[rid] = lm
             continue
 
         tbl = pa.table({

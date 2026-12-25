@@ -170,16 +170,16 @@ def test_flowgrain_resolves_the_override_at_the_open(pre_t0, monkeypatch, rel):
 
 
 @pytest.mark.parametrize("rel", sorted(FLOW))
-def test_flowgrain_after_t0_writes_only_the_build_under_the_lock(tmp_path, monkeypatch, rel):
+def test_flowgrain_after_t0_writes_only_the_build_under_the_lock(tmp_path, monkeypatch, live_checkout, rel):
     m, src, cat = _flow(rel, tmp_path, monkeypatch)
     from updater import config
     (tmp_path / "CUTOVER").write_text("")
     monkeypatch.setattr(cutover, "FLAG_PATH", str(tmp_path / "CUTOVER"))
     monkeypatch.setattr(catalog_path, "LOCK_PATH", str(tmp_path / "state" / "writer.lock"))
-    data_root = tmp_path / "clean_full"
+    data_root = live_checkout / "data" / "clean_full"
+    assert config.DATA_ROOT == str(data_root)
     (data_root / src).mkdir(parents=True)
     (data_root / src / "DS_L.parquet").write_bytes(_pq(["L=1"]))
-    monkeypatch.setattr(config, "DATA_ROOT", str(data_root))
     monkeypatch.setattr(sys, "argv", ["x", "--catalog", "--threads", "1"])
     monkeypatch.setattr(catalog_path, "BUILD_PATH", str(tmp_path / "the_build.db"))
     with pytest.raises(cutover.CutoverRefused, match="not"):
@@ -187,6 +187,13 @@ def test_flowgrain_after_t0_writes_only_the_build_under_the_lock(tmp_path, monke
     monkeypatch.setattr(catalog_path, "BUILD_PATH", str(cat))
     with pytest.raises(cutover.CutoverRefused, match="single-writer lock"):
         m.main()
+    before = _q(cat, "SELECT * FROM series ORDER BY 1")
+    with monkeypatch.context() as other:                   # planted fault: another store folder gets no lock at all
+        other.setattr(config, "DATA_ROOT", str(tmp_path / "clean_full"))
+        with pytest.raises(cutover.NotLiveCheckout, match="config.DATA_ROOT"):
+            with catalog_path.write_session():
+                m.main()
+    assert _q(cat, "SELECT * FROM series ORDER BY 1") == before
     with catalog_path.write_session():
         m.main()
     assert _q(cat, "SELECT series_id FROM series ORDER BY 1") == [(f"{src}:DS_L",), ("zz:keep",)]
@@ -262,6 +269,7 @@ def test_make_servable_before_t0_reads_the_checkout_s_catalogue_read_only(pre_t0
     monkeypatch.setattr(m, "ROOT", str(root))
     monkeypatch.setattr(m, "_prepare_process", lambda: None)
     monkeypatch.setattr(m.r2_util, "client", lambda *a, **k: object())
+    monkeypatch.setattr(m.csv_proof, "refuse_missing", lambda *a, **k: [])          # tests/test_csv_proof.py
     monkeypatch.setattr(m.bm, "from_env", lambda *a, **k: object())
     monkeypatch.setattr(m, "sync_parquet", lambda client, src: 1)
     monkeypatch.setattr(m, "subprocess", types.SimpleNamespace(

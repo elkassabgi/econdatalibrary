@@ -47,10 +47,13 @@ import requests
 from ... import config, blob, merge
 from ...errors import TransientError, DefinitiveError
 from ..base import Result
-from ._common import Deadline, Tally, finalize
+from ._table_width import Narrow, Width
+from ._common import UNBOOKED_STOP, Deadline, Tally, finalize, sane_since
 from ._vintage import content_hash
+from ._state_file import load_state
 
 # Reuse the ingester's URLs + parse logic VERBATIM (do not re-implement).
+from core import pxweb as _pxweb
 from jobs import ingest_dst as ing
 
 SOURCE = "dst"
@@ -166,16 +169,15 @@ def _load_manifest() -> dict:
     # ever due — the store froze at 2026-04 behind four months of daily green no_change
     # while the #54 fix converged only on the workstation. The manifest is state, and
     # state lives where the store lives.
-    path = os.path.join(config.source_dir(SOURCE), MANIFEST_NAME)
-    data = blob.read_bytes(path)
-    if data is not None:
-        try:
-            d = json.loads(data.decode("utf-8"))
-            d.setdefault("tables", {})
-            return d
-        except Exception:
-            pass
-    return {"tables": {}}
+    #
+    # A DAMAGED manifest is not an absent one: read as absent, the cold start below took the catalogue's present dates
+    # as done, and no table that had moved until then was asked again.
+    d = load_state(config.source_dir(SOURCE), MANIFEST_NAME, SOURCE,
+                   'do not delete this file and do not write {}: the cold start then takes the present dates as done; '
+                   'put an older copy back, or '
+                   'write {"tables": {"-": ""}}: then every table is asked again')
+    d.setdefault("tables", {})
+    return d
 
 
 def _save_manifest(man: dict) -> None:
@@ -230,6 +232,67 @@ def _global_max_date() -> str | None:
     return best.isoformat() if best else None
 
 
+_WIDTH = Width(SOURCE)                      # what each table held in its last full period (_table_width)
+
+
+def _wide_selections(table_id: str, variables: list) -> list:
+    """[] when the ingester's own selection is right. Otherwise the selections, oldest periods first, that ask a table
+    we hold in more series than that selection takes: every value, the periods from the last full one on.
+    Raises Narrow when one period is over the limit."""
+    own = ing._query_selection(variables)
+    tvar = next((s for s in own if s.get("_time")), None)
+    path = _subj_path(_subj(table_id))
+    if tvar is None or all(s["_all"] for s in own):
+        return []
+    try:
+        t = blob.read_table(path, columns=["series_key", "obs_date"]) if blob.exists(path) else None
+    except OSError as e:
+        print(f"[{SOURCE}] {table_id}: store not readable for the width check ({e}); the merge reads the same file and "
+              f"refuses then", flush=True)
+        return []
+    last: dict[str, dt.date] = {}
+    if t is not None:
+        t = t.filter(pc.starts_with(t.column("series_key"), f"DST:{table_id}:"))
+        for k, d in zip(t.column("series_key").to_pylist(), t.column("obs_date").to_pylist()):
+            if d is not None and sane_since(d) is not None and (k not in last or d > last[k]):
+                last[k] = d
+    dates = {table_id: max(last.values(), default=dt.date.min)}        # nothing stored: every period
+    _WIDTH.read(last, lambda k: table_id, dates)
+    from_last = [c for c in tvar["values"] if (ing.parse_date(c) or dt.date.min) >= dates[table_id]]
+    query = [{"code": s["code"], "selection": {"filter": "item", "values":
+              (from_last or tvar["values"][-1:]) if s is tvar else s["values"]}} for s in own]
+    listed = [{"code": v["id"], "values": [x["id"] for x in v.get("values", [])]} for v in variables]
+    parts = _WIDTH.plan(table_id, query, listed, tvar["code"], ing.parse_date, ing.MAX_CELLS)
+    if parts[0] is query:
+        return []
+    return [[{"code": q["code"], "values": q["selection"]["values"], "_time": s["_time"], "_all": s is not tvar}
+             for q, s in zip(part, own)] for part in parts]
+
+
+def _ask_wide(table_id: str, variables: list, parts: list, suppressed):
+    """(rows, outcome) of the selections of _wide_selections: all of them, or "failed"."""
+    rows: list = []
+    for i, part in enumerate(parts):
+        got, why = ing._post_rows(table_id, part, variables, suppressed)
+        if why not in ("ok", "all_null"):
+            if ing._LAST_POST["status"] in (400, 403, 404) and (no := _WIDTH.refused(table_id, i + 1)):
+                raise no
+            return [], why
+        if i and _WIDTH.alone(table_id, got):
+            break
+        rows += got
+    flags = {s["code"]: s for s in parts[0]}
+
+    def _old(q):
+        got, why = ing._post_rows(table_id, [{**flags[x["code"]], "values": x["selection"]["values"]} for x in q],
+                                  variables, suppressed)
+        if why not in ("ok", "all_null") and ing._LAST_POST["status"] not in (400, 403, 404):
+            raise TransientError(f"{table_id}: data POST {why}")
+        return got if why in ("ok", "all_null") else None
+    rows += _WIDTH.older(table_id, rows, _old)
+    return rows, "ok" if rows else "all_null"
+
+
 def _fetch_table_rows(table_id: str):
     """Re-pull one table's whole history via the ingester's query_table (which itself
     GETs /tableinfo then POSTs /data and parses JSON-stat). Returns
@@ -252,9 +315,13 @@ def _fetch_table_rows(table_id: str):
         return [], False  # genuinely no variables -> legitimately empty table
     n0 = len(ing.BULK_FALLBACKS)
     try:
+        parts = _wide_selections(table_id, variables)
         # the table's own suppressedDataValue: DST's value for a cell its BULK format leaves out (ingest_dst)
-        rows, outcome = ing.query_table_detailed(table_id, variables,
-                                                 suppressed=meta.get("suppressedDataValue"))
+        rows, outcome = (_ask_wide(table_id, variables, parts, meta.get("suppressedDataValue")) if parts else
+                         ing.query_table_detailed(table_id, variables,
+                                                  suppressed=meta.get("suppressedDataValue")))
+    except Narrow:
+        raise
     except Exception as e:                                           # noqa: BLE001
         _reraise_unit_timeout(e)
         return [], True
@@ -280,6 +347,8 @@ def _fetch_table_rows(table_id: str):
         # span_time) - nothing is stored, and the table counts as processed so it is not re-pulled every run
         print(f"[{SOURCE}] {table_id}: every period is a multi-year or part-year window - not dated, nothing "
               f"stored", flush=True)
+    if why := _pxweb.time_in_key(rows, table_id, next((v.get("id") for v in variables if v.get("time")), None)):
+        raise Narrow(why)
     return rows, False
 
 
@@ -409,10 +478,10 @@ def update(unit, since) -> Result:
 
     # Catalog drives both change-detection and the work set. A transient/definitive
     # here propagates (honest: do not stamp success on a catalog outage).
+    man = _load_manifest()
     tables = _fetch_catalog()
     by_id = {t["id"]: t for t in tables if t.get("id")}
 
-    man = _load_manifest()
     seen = man.get("tables", {})  # {table_id: updated} processed in prior runs
     on_disk = _existing_subjects()
 
@@ -465,6 +534,7 @@ def update(unit, since) -> Result:
     # a bound is a budget and not a truncation. dst satisfies that via the per-table
     # manifest: `due` is recomputed from it every run, so each run starts somewhere new.
     dl = Deadline(minutes=BUDGET_MIN)
+    _WIDTH.deadline = dl
     drained = 0
     capped = False
 
@@ -480,7 +550,11 @@ def update(unit, since) -> Result:
         processed_ok: dict[str, str] = {}  # table_id -> updated, only for clean fetches
 
         for tid in batch:
-            rows, transient = _fetch_table_rows(tid)
+            try:
+                rows, transient = _fetch_table_rows(tid)
+            except Narrow as e:
+                e.book(tally)   # -> partial; NOT marked processed: it stays owed, by name
+                continue
             if transient:
                 tally.transient_unit(tid)  # -> partial; table NOT marked processed; requeued (named)
                 continue
@@ -489,6 +563,10 @@ def update(unit, since) -> Result:
                 processed_ok[tid] = str(by_id[tid].get("updated", ""))
                 continue
             by_subject.setdefault(_subj(tid), []).extend(rows)
+            owed = tid in _WIDTH.left
+            _WIDTH.book(tally, tid)
+            if owed:                           # its later periods
+                continue
             processed_ok[tid] = str(by_id[tid].get("updated", ""))
 
         # Merge each affected subject parquet via merge_and_write (atomic/dedup/never-shrink).
@@ -554,12 +632,13 @@ def update(unit, since) -> Result:
     # 472 tables behind Statistics Denmark while reporting "no new rows". `partial` does
     # not set last_success_utc, which is exactly the honest signal, and it matches the
     # convention Deadline documents for a budgeted fetcher.
-    if capped and res.status in ("ok", "no_change"):
+    if capped and (res.status in ("ok", "no_change") or (res.error or "").startswith(UNBOOKED_STOP)):
         res = Result(status="partial", obs=res.obs, last_obs_date=res.last_obs_date,
                      new_vintage=res.new_vintage, series_cursors=res.series_cursors,
                      merged_rows=res.merged_rows, cursor_cap_hit=res.cursor_cap_hit,
                      changed_keys=res.changed_keys, window_stop=res.window_stop,
                      build_receipt=res.build_receipt, turn_end_ts=res.turn_end_ts,
+                     csv_batch=res.csv_batch, withdrawn_numbers=res.withdrawn_numbers,
                      error=f"budget spent with {remaining} of {len(due)} due table(s) "
                            f"still behind upstream; manifest checkpointed, a later pass drains them")
     return _with_catalog_token(_with_note(res, _bulk_fallback_note()), tables)

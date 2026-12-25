@@ -49,6 +49,7 @@ import pyarrow.parquet as pq
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, ROOT)
+from core.atomic import to_disk  # noqa: E402
 
 BUCKET = "econ-data"
 
@@ -124,10 +125,19 @@ def lost_identities(local_path: str, new_path: str):
     # exist at once - the reviewer's point that the old gate at the query bounded comparisons
     # and never connections (R628). Downloads are unaffected; they hold no connection.
     with _compare_gate:
-        return _lost_identities_gated(local_path, new_path)
+        return _lost_identities_gated(local_path, new_path, _lost_identities)
 
 
-def _lost_identities_gated(local_path: str, new_path: str):
+def lost_rows(local_path: str, new_path: str):
+    """(count, mode) of the LOCAL ROWS that the incoming file does not hold with the same value in every column of
+    the local file, copies counted. lost_identities() does not count a value revised under an unchanged identity;
+    where nobody can prove that R2 is the authority, that value is a loss too (T0 plan step SB, P2;
+    tools/selfhost/guarded_pull.py). A local column that the incoming file does not have raises."""
+    with _compare_gate:
+        return _lost_identities_gated(local_path, new_path, _lost_rows_every_column)
+
+
+def _lost_identities_gated(local_path: str, new_path: str, compare):
     import duckdb
     import shutil
     q = duckdb.connect()
@@ -141,7 +151,7 @@ def _lost_identities_gated(local_path: str, new_path: str):
     os.makedirs(spill, exist_ok=True)
     q.execute(f"SET temp_directory='{spill.replace(os.sep, '/')}'")
     try:
-        return _lost_identities(q, local_path, new_path)
+        return compare(q, local_path, new_path)
     finally:
         q.close()
         shutil.rmtree(spill, ignore_errors=True)
@@ -296,6 +306,16 @@ def _norm(col: str, typ: str, typ_other: str = "") -> str:
     return f'"{q}"::VARCHAR'
 
 
+def _lost_rows_every_column(q, local_path: str, new_path: str):
+    lp, rp = (str(p).replace(os.sep, "/") for p in (local_path, new_path))
+    types, types_r = ({r[0]: str(r[1]).upper() for r in q.execute(
+        f"describe select * from read_parquet('{p}')").fetchall()} for p in (lp, rp))
+    missing = [c for c in types if c not in types_r]
+    if missing:
+        raise IdentityCheckFailed(f"the incoming file is missing {len(missing)} local column(s): {missing[:6]}")
+    return _lost_rows_whole(q, lp, rp, list(types), types, types_r)
+
+
 def _lost_rows_whole(q, lp: str, rp: str, cols, types, types_r):
     """Copy-aware count of WHOLE ROWS the local file holds that the incoming file lacks."""
     return _lost_rows_whole_locked(q, lp, rp, cols, types, types_r)
@@ -418,8 +438,9 @@ def r2_authoritative(src: str):
             reg = yaml.safe_load(f) or {}
         # The entry that OWNS the directory: its out_dir (default: its source_id). An entry whose
         # source_id is the directory's name but whose out_dir is elsewhere does not own it (AR-464).
+        # An entry whose program writes a second folder names it in second_dirs, and owns it too.
         ents = [e for e in (reg.get("sources") or []) if isinstance(e, dict)
-                and (e.get("out_dir") or e.get("source_id")) == src]
+                and src in (e.get("out_dir") or e.get("source_id"), *(e.get("second_dirs") or ()))]
     except Exception as e:                                            # noqa: BLE001
         return False, (f"updater/registry.yaml unreadable ({type(e).__name__}) - cannot prove R2 "
                        f"is authoritative")
@@ -504,9 +525,14 @@ def _revision_holds(dest: str, tmp: str, recorded):
     return None
 
 
-def sync_source(s3, rec, apply: bool, include_revised: bool = False, revised_report=None):
+def sync_source(s3, rec, apply: bool, include_revised: bool = False, revised_report=None, gate=None):
     """(pulled, ahead). `revised_report`, when a dict, receives `replaced` and `refused`: the revised
-    names actually replaced, and every other revised name of this record - whatever refused it."""
+    names actually replaced, and every other revised name of this record - whatever refused it.
+
+    `gate` (tools/selfhost/guarded_pull.py; None = as always) can only stop a file that this function would
+    replace, never admit one. gate.start(n, tmp) is asked before the download, gate.allow(n, dest, tmp, lost, mode)
+    after the last check here, and gate.replace(n, dest, tmp) does the replace. Each returns None or the reason why
+    the local file is kept, and raises nothing. gate.WORKERS is its limit of files at one time."""
     src, root = rec["source"], rec["root"]
     names = [n for n, _l, _r in rec["behind"]] + list(rec["r2_only"])
     # The recorded counts are no longer consulted: the check re-classifies the bytes in hand
@@ -543,6 +569,7 @@ def sync_source(s3, rec, apply: bool, include_revised: bool = False, revised_rep
     stale_revised = []  # a recorded revision that no longer describes the files: local kept
     local_newer = []    # a revision refused on DIRECTION: local written at/after R2's object
     revised_done = []   # same-shape revisions REPLACED - appended only after os.replace (R652)
+    by_gate = []        # files that `gate` stopped: local kept
     stamp = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
     ledger = os.path.join(ROOT, "logs", f"_mirror_sync_withdrawals_{stamp}_{src}.tsv")
     os.makedirs(os.path.dirname(ledger), exist_ok=True)
@@ -554,8 +581,14 @@ def sync_source(s3, rec, apply: bool, include_revised: bool = False, revised_rep
         with lock:
             led.write(f"{src}\t{n}\t{lost}\t{mode}\t{outcome}\n"); led.flush(); os.fsync(led.fileno())
 
+    def hold(n, why):
+        with lock:
+            by_gate.append((n, why))
+        record(n, "", "", f"HELD BY THE GATE - local kept: {why}")
+
     def one(n):
         # `n` is a RELATIVE PATH, which for bea and eia contains a directory component.
+        acted = False       # True from the replace on: a later fault must not say "local kept"
         try:
             dest = os.path.join(d, *(n + ".parquet").split("/"))
             os.makedirs(os.path.dirname(dest), exist_ok=True)
@@ -565,6 +598,9 @@ def sync_source(s3, rec, apply: bool, include_revised: bool = False, revised_rep
             # runs cannot share it, and the temp is cleaned on every path.
             tmp = f"{dest}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp"
             try:
+                if gate is not None and (why := gate.start(n, tmp)):
+                    hold(n, why)
+                    return
                 s3.download_file(BUCKET, f"{root}/{src}/{n}.parquet", tmp)
                 # RE-CLASSIFY THE BYTES IN HAND, with the producer's own decision function.
                 #
@@ -831,8 +867,14 @@ def sync_source(s3, rec, apply: bool, include_revised: bool = False, revised_rep
                     record(n, lost, mode, f"REVISION - replacing with R2's copy - intent: same shape, "
                                           f"content fingerprint local {rev[n][0]} vs R2 {rev[n][1]}, "
                                           f"both re-checked on the bytes in hand")
+                if gate is not None and (why := (gate.allow(n, dest, tmp, lost, mode)
+                                                 or gate.replace(n, dest, tmp))):
+                    hold(n, why)
+                    return
                 try:
-                    os.replace(tmp, dest)
+                    if gate is None:
+                        to_disk(tmp)               # first: the ledger's "replaced" is flushed, so the file must be too
+                        os.replace(tmp, dest)
                 except OSError as e:
                     check_failed.append((n, f"replace failed: {e!r}"[:80]))
                     record(n, "", "", f"replace FAILED - local kept: {' '.join(str(e).split())[:100]}")
@@ -846,6 +888,7 @@ def sync_source(s3, rec, apply: bool, include_revised: bool = False, revised_rep
                         record(n, "", "", "and the copy being KEPT is the corrupt one - this "
                                           "file is unreadable until the next sync succeeds")
                     return
+                acted = True
                 # THE ACT HAS HAPPENED. Every list a completed-tense summary line
                 # counts is appended HERE and nowhere earlier, so no wording of those lines can
                 # outrun `os.replace`. Ordering, not phrasing: round 14 fixed the two ledger
@@ -878,8 +921,10 @@ def sync_source(s3, rec, apply: bool, include_revised: bool = False, revised_rep
             # which ones afterwards: printed truncated to three and never written down, they
             # were unrecoverable from the log (R617 MEDIUM 4).
             fail.append((n, repr(e)[:60]))
-            record(n, "", "", f"DOWNLOAD FAILED - local kept: {' '.join(str(e).split())[:100]}")
-    with concurrent.futures.ThreadPoolExecutor(max_workers=MIRROR_SYNC_WORKERS) as ex:
+            what = ("FAULT AFTER THE REPLACE - R2's copy is on disk" if acted else "DOWNLOAD FAILED - local kept")
+            record(n, "", "", f"{what}: {' '.join(str(e).split())[:100]}")
+    workers = MIRROR_SYNC_WORKERS if gate is None else min(MIRROR_SYNC_WORKERS, gate.WORKERS)
+    with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as ex:
         list(ex.map(one, names))
     led.close()
     if fail:
@@ -969,7 +1014,10 @@ def sync_source(s3, rec, apply: bool, include_revised: bool = False, revised_rep
         print(f"   {src}: {len(local_newer)} revised file(s) were written LOCALLY at or after R2's "
               f"object - content cannot say R2 is the newer side, so local copies kept (a merge "
               f"decision, like the ahead queue): {sorted(local_newer)[:3]}")
-    if not (withdrawals or check_failed or fail or stale_files or weak_identity
+    if by_gate:
+        print(f"   {src}: {len(by_gate)} file(s) were HELD by the gate - local copies kept, each in {ledger}: "
+              f"{sorted(by_gate)[:3]}")
+    if not (withdrawals or check_failed or fail or stale_files or weak_identity or by_gate
             or unreadable_local or junk_kept or revised_done or stale_revised or local_newer):
         try:
             os.remove(ledger)   # nothing to keep
@@ -985,7 +1033,7 @@ def sync_source(s3, rec, apply: bool, include_revised: bool = False, revised_rep
         revised_report["replaced"] = sorted(revised_done)
         revised_report["refused"] = sorted(set(asked) - set(revised_done))
     return (len(names) - len(fail) - len(check_failed) - len(stale_files) - len(stale_revised)
-            - len(local_newer)), ahead
+            - len(local_newer) - len(by_gate)), ahead
 
 
 def main() -> int:

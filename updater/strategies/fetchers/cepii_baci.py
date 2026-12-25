@@ -59,18 +59,25 @@ only when its sidecar differs from the advertised release; rebuilds stage OUTSID
 data/clean_full and replace only after verification; and the stamped vintage is _token() over
 the releases actually in place — the same helper current_vintage() uses, so a finished run
 closes the gate.
+
+THE CREDIT LINE (2026-12-23). The licence (etalab-2.0) asks for the source AND the date of the last update when it is known
+(R136). Both change with a release, so no text is kept in a config: after T0 the pass that installs a release also reads
+the date that CEPII states for it, keeps it in the projection's sidecar, and writes the texts
+(tools/catalog_cepii_baci.py write_texts).
 """
 from __future__ import annotations
 
+import datetime as dt
 import hashlib
 import json
 import os
 import re
 import sys
+import threading
 
 import requests
 
-from ... import blob, config
+from ... import blob, config, unrecorded
 from ...errors import DefinitiveError, TransientError
 from ..base import Result
 from ._common import Tally, finalize, merge_cursors
@@ -81,18 +88,50 @@ UA = {"User-Agent": "Econ-Fin Data Library admin@econdatalibrary.com"}
 # Only what the store already holds — see the docstring. Widening this is a data decision.
 WANT_HS = ("HS17", "HS96")
 RE_REL = re.compile(r"BACI_HS(\d{2})_V(\d{6}[a-z]?)")
+RE_STATED = re.compile(r"Last\s+update\s*:\s*([A-Z][a-z]+ \d{1,2}, \d{4})")
+MONTHS = ("January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November",
+          "December")
 
 
-def _releases(sess=None) -> dict:
-    """{'HS17': 'V202601', ...} as advertised on CEPII's own product page."""
+def _page_text(sess=None) -> str:
     sess = sess or requests.Session()
     try:
         r = sess.get(PAGE, headers=UA, timeout=180)
         r.raise_for_status()
     except Exception as e:                                     # noqa: BLE001
         raise TransientError(f"{SOURCE}: CEPII product page unreachable: {e!r}") from e
+    return r.text
+
+
+PAGE_LIMIT_S = 120.0
+
+
+def _page_within_limit() -> str:
+    """CEPII's page for the credit line, with a limit for the WHOLE read. The timeout of requests is for each read, so a page
+    that sends a few bytes at a time could hold a pass for ever. The thread is a daemon: it cannot hold the process."""
+    got = {}
+
+    def read():
+        try:
+            got["page"] = _page_text()                          # its own session: the caller's is not shared
+        except Exception as e:                                  # noqa: BLE001
+            got["error"] = e
+    t = threading.Thread(target=read, daemon=True, name="cepii-page")
+    t.start()
+    t.join(PAGE_LIMIT_S)
+    if "page" in got:
+        return got["page"]
+    raise got.get("error") or TransientError(f"{SOURCE}: CEPII's page did not end within {PAGE_LIMIT_S:.0f} s")
+
+
+def _releases(sess=None) -> dict:
+    """{'HS17': 'V202601', ...} as advertised on CEPII's own product page."""
+    return _parse_releases(_page_text(sess))
+
+
+def _parse_releases(page: str) -> dict:
     out = {}
-    for hs, v in RE_REL.findall(r.text):
+    for hs, v in RE_REL.findall(page):
         # MAX, not last-wins (2026-11-19): the page can list an older release after the current
         # one, and this value now picks the download URL. V-strings sort lexically
         # (V202401 < V202401b < V202601).
@@ -100,6 +139,26 @@ def _releases(sess=None) -> dict:
         if k not in out or v > out[k]:
             out[k] = v
     return out
+
+
+def _stated_date(page: str, release: str):
+    """The date that CEPII states for `release`, in its own words ("January 30, 2026"), or None. The page has one date, for
+    the release that it shows: so None when it shows another release, no date or two, or a date before the month
+    of the release."""
+    if _parse_releases(page).get("HS96") != release:
+        return None
+    text = re.sub(r"\s+", " ", re.sub(r"<[^>]*>", " ", page).replace("&nbsp;", " "))
+    found = set(RE_STATED.findall(text))
+    if len(found) != 1:
+        return None
+    words = found.pop()
+    month, day, year = words.replace(",", "").split()
+    try:
+        d = dt.date(int(year), MONTHS.index(month) + 1, int(day))
+    except ValueError:
+        return None
+    first = dt.date(int(release[1:5]), int(release[5:7]), 1)
+    return words if first <= d <= dt.date.today() + dt.timedelta(days=1) else None
 
 
 def _token(pairs) -> str:
@@ -171,6 +230,86 @@ def _pairs_release(out_dir: str):
     return st.get("release") if st else None
 
 
+def release_facts(out_dir: str, *, record: bool = True):
+    """{"release", "stated", "read_on"} for the credit line, or None when the store does not prove its release (the projection
+    and its country codes must name the same one). The date is read from CEPII's page once for each release and kept in the
+    projection's sidecar, which a new release replaces."""
+    st = _pairs_state(out_dir)
+    if not st or not st.get("release") or _codes_release(out_dir) != st["release"]:
+        return None
+    if not st.get("stated_last_update"):
+        stated = _stated_date(_page_within_limit(), st["release"])
+        if stated:
+            d = dt.date.today()
+            st.update(stated_last_update=stated, stated_read_on=f"{MONTHS[d.month - 1]} {d.day}, {d.year}")
+            if record:
+                from jobs import ingest_cepii_baci as J
+                J._write_json_atomic(os.path.join(out_dir, PAIRS_SIDECAR), st)
+    return {"release": st["release"], "stated": st.get("stated_last_update"), "read_on": st.get("stated_read_on")}
+
+
+def record_texts(out_dir: str, **result) -> None:
+    """What became of the texts, in the projection's sidecar: a new release replaces it, so its texts are owed again."""
+    from jobs import ingest_cepii_baci as J
+    st = _pairs_state(out_dir)
+    if st:
+        st["texts"] = {"at": dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds"), **result}
+        J._write_json_atomic(os.path.join(out_dir, PAIRS_SIDECAR), st)
+
+
+def write_owed_texts(out_dir: str | None = None) -> None:
+    """Write the credit line and the citation while they are owed: in the pass that loads a release, and at the end of every
+    pass (updater/run.py) until the texts are written with a date. Never raises, and never touches the run's result: a
+    partial run would be due at every pass, and each of them would book every served CSV again (rederive_owed). Its
+    signal is texts_problem(), which the daily mail prints. Only after T0: before it users see D1, and a cloud run has a
+    catalogue that it throws away."""
+    from core import cutover
+    if not cutover.is_cut_over():
+        return
+    out_dir = out_dir or config.source_dir(SOURCE)
+    try:
+        st = _pairs_state(out_dir)
+        if not st or ((st.get("texts") or {}).get("ok") and st.get("stated_last_update")):
+            return
+        try:
+            facts = release_facts(out_dir)
+            if facts is None:
+                raise TransientError("the projection and its country codes do not name the same release")
+            from tools.catalog_cepii_baci import DateKept, write_texts
+            try:
+                done = write_texts(facts)
+            except DateKept as e:
+                record_texts(out_dir, ok=False, kept=e.date)
+            else:
+                record_texts(out_dir, ok=True, titles=done["titles_of_another_release"])
+        except Exception as e:                                 # noqa: BLE001
+            record_texts(out_dir, ok=False, why=f"{type(e).__name__}: {str(e)[:100]}")
+    except Exception as e:                                     # noqa: BLE001
+        print(f"[{SOURCE}] the state of the texts was not written — {type(e).__name__} {str(e)[:120]}", flush=True)
+    print(f"[{SOURCE}] texts: {texts_problem(out_dir) or 'written'}", flush=True)
+
+
+def texts_problem(out_dir: str | None = None) -> str | None:
+    """One line for the daily mail after T0, or None when the texts and titles that users see name the release in the store.
+    Reads the sidecar only: no network, no catalogue."""
+    tool = "tools/catalog_cepii_baci.py"
+    st = _pairs_state(out_dir or config.source_dir(SOURCE))
+    if not st or not st.get("release"):
+        return f"{SOURCE}: the store does not prove its release, so its texts cannot be checked"
+    rel, texts = st["release"], st.get("texts") or {}
+    if not texts:
+        return f"{SOURCE}: the texts for {rel} are not written yet"
+    if texts.get("kept"):
+        return f"{SOURCE}: CEPII's page gives no usable date now; the old text for {rel} stays, it is right ({texts['kept']}); each pass looks again"
+    if not texts.get("ok"):
+        return f"{SOURCE}: the texts for {rel} are not written ({texts.get('why')}); each pass tries again"
+    if texts.get("titles"):
+        return f"{SOURCE}: {texts['titles']:,} titles do not name {rel}: a person runs {tool} --vintage {rel} --apply"
+    if not st.get("stated_last_update"):
+        return f"{SOURCE}: CEPII's page states no usable date for {rel}, so the credit line names the release only; each pass looks again"
+    return None
+
+
 def update(unit, since) -> Result:
     """Install the advertised release of each WANT_HS classification, verified, then project.
 
@@ -221,6 +360,7 @@ def update(unit, since) -> Result:
             tally.transient_unit(f"{hs} {ver} download — {type(e).__name__} {str(e)[:80]}")
             continue
         try:
+            unrecorded.before_write(os.path.join(out_dir, hs), None)
             out = J.ingest_zip(hs, zip_path, release=ver, out_dir=out_dir, stage_dir=stage)
         except J.ReleaseRefused as e:
             tally.structural_unit(f"{hs} {ver} refused — {str(e)[:160]}")
@@ -308,6 +448,9 @@ def update(unit, since) -> Result:
         # Never let ok/no_change stand over a store that is not at the advertised release: the
         # strategy would fill in the probed token and seal it (bulk_snapshot_if_changed:70).
         tally.transient_unit(f"not at the advertised release: {', '.join(not_in_place)}")
+
+    if hs96_ready and _pairs_release(out_dir) == hs96_ver and not tally.structural:
+        write_owed_texts(out_dir)
 
     res = finalize(tally, total, since or None, source=SOURCE, series_cursors=cursors or None)
     if projected:

@@ -307,7 +307,7 @@ def pass_env(monkeypatch, tmp_path, slept):
     monkeypatch.setattr(B.config, "source_dir", lambda src: str(tmp_path / src))
     monkeypatch.setattr(B.blob, "row_count", lambda p: 0)
     monkeypatch.setattr(B, "_dbid_max", lambda p: {})
-    monkeypatch.setattr(B, "_build_query", lambda variables, since_max: (["q"], 1))
+    monkeypatch.setattr(B, "_build_query", lambda variables, since_max: ([{"code": "Jahr", "selection": {"filter": "item", "values": ["2025"]}}], 1))
     monkeypatch.setattr(B, "parse_jsonstat2_bfs", lambda resp, prefix, tc: [(f"{prefix}:x=1", D0, 1.0)])
     monkeypatch.setattr(B.blob, "read_bytes", lambda p: store.get(p.replace("\\", "/").split("/")[-1]))
     monkeypatch.setattr(B.blob, "write_bytes_atomic",

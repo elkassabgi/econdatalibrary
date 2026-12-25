@@ -914,16 +914,38 @@ def test_process_check_refuses_a_failed_or_an_empty_listing(monkeypatch, broken)
         ed.local_pass_running("zz_none.ps1")
 
 
+def _child_is_dated(rows, pid, name) -> bool:
+    """Has the parent a child `name` with an age that fits? Both ages come from ONE listing. Until 2026-12-24 the age of
+    the parent came from the listing before: on a busy machine a listing takes seconds, the child was older by then, and
+    the test was red and green by turns."""
+    return any(c["name"].lower() == name and c["age_s"] is not None and 0 <= c["age_s"] <= r["age_s"] + 1
+               for r in rows if r["pid"] == pid and r["age_s"] is not None for c in r["children"])
+
+
+@pytest.mark.parametrize("parent, child, fits", [
+    (5, "C 700 701 4 python.exe", True), (5, "C 700 701 6 python.exe", True),       # one second: the ages are cut to seconds
+    (14, "C 700 701 14 python.exe", True),                                          # a slow machine: both are older
+    (5, "C 700 701 9 python.exe", False), (5, "C 700 701 ? python.exe", False),     # a child dated wrong, or not at all
+    (5, "C 700 701 4 other.exe", False), (5, None, False)])                         # another name, no child line
+def test_the_age_of_a_child_is_judged_within_one_listing(parent, child, fits):
+    lines = [f"P 700 {parent} 2026-12-24T10:00:00Z U - -", *([child] if child else []),
+             "P 800 1 2026-12-24T10:00:00Z R - S", "END 2 90"]
+    assert _child_is_dated(ed.parse_process_rows("\n".join(lines)), 700, "python.exe") is fits
+
+
 @pytest.mark.skipif(os.name != "nt", reason="the process check is a Windows CIM query")
-def test_process_check_reports_the_real_child_of_an_unreadable_powershell(monkeypatch):
+@pytest.mark.parametrize("slow", [0, 4], ids=["", "slow_listing"])
+def test_process_check_reports_the_real_child_of_an_unreadable_powershell(monkeypatch, slow):
     """The PowerShell half of the child rule, on a REAL process tree (review of 2026-12-15, B1): a planted
     powershell with a python child. No test can start an elevated process, so in this test only the snippet is
     told to read the planted pid as unreadable - the same way the broken-listing tests replace text. A snippet
     that prints no child line, renames the child, mis-dates it, or reads every powershell as readable fails here."""
     pat = f"zz_{uuid.uuid4().hex[:10]}.ps1"
     child_name = os.path.basename(sys.executable).lower()
+    real = ed.process_rows
+    monkeypatch.setattr(ed, "process_rows", lambda *a, **k: time.sleep(slow) or real(*a, **k))    # a busy machine
     p = subprocess.Popen(["powershell", "-NoProfile", "-Command",
-                          f"& '{sys.executable}' -c 'import time; time.sleep(40)'"])
+                          f"& '{sys.executable}' -c 'import time; time.sleep(120)'"])     # longer than all listings on a busy machine
     kids = []
     try:
         time.sleep(3)
@@ -933,16 +955,16 @@ def test_process_check_reports_the_real_child_of_an_unreadable_powershell(monkey
         monkeypatch.setattr(ed, "_PS_CHECK", ed._PS_CHECK.replace(
             readable_rule, f"if ($null -ne $p.CommandLine -and $p.ProcessId -ne {p.pid}) {{ $k = 'R'; "))
         mine = []
-        for _ in range(20):                       # the child appears a moment after its parent
+        for _ in range(6 if slow else 20):        # the child appears a moment after its parent
             mine = [u for u in ed.local_pass_probe(pat)[1] if u["pid"] == p.pid]
             if mine and child_name in [c.lower() for c in mine[0]["children"]]:
                 break
             time.sleep(1)
         assert len(mine) == 1 and 0 <= mine[0]["age_s"] <= 120 and mine[0]["created_utc"], mine
         assert child_name in [c.lower() for c in mine[0]["children"]], mine
-        kids = [c for r in ed.process_rows(pat) if r["pid"] == p.pid for c in r["children"]]
-        assert any(c["name"].lower() == child_name and c["age_s"] is not None
-                   and 0 <= c["age_s"] <= mine[0]["age_s"] + 1 for c in kids), kids
+        rows = ed.process_rows(pat)
+        kids = [c for r in rows if r["pid"] == p.pid for c in r["children"]]
+        assert _child_is_dated(rows, p.pid, child_name), rows
         # past the limit it still BLOCKS, because of that child
         blocking, waived = ed.split_unreadable([dict(mine[0], age_s=10 * LIMIT_S)])
         assert waived == [] and len(blocking) == 1
@@ -1121,7 +1143,7 @@ def test_runner_lock_then_reread_behaves(case, tmp_path):
         lp = "@('4242','99')"
     nl = chr(13) + chr(10)
     head = [ "function Say([string]$m) { Write-Output ('SAY: ' + $m) }", f"$lockFile = '{lock}'",
-             "$script:lockFile = $lockFile", f"$lp = {lp}", "$selfHosted = $false", "$SkipCiCheck = $false",
+             "$script:lockFile = $lockFile", f"$lp = {lp}", f". '{ROOT}/tools/desktop_pass_plan.ps1'", "$selfHosted = $false", "$SkipCiCheck = $false",
              f"$pythonExe = '{sys.executable}'", f"$repo = '{tmp_path / 'repo'}'"]
     body = nl.join(head) + nl + _lock_region().replace(chr(10), nl) + nl + "Write-Output 'REACHED-PULL'" + nl + "exit 0" + nl
     h = tmp_path / "h.ps1"
@@ -1596,7 +1618,11 @@ def test_lc_limit_is_at_least_180_min_and_twice_the_bounded_life_before_the_lock
     # the runner still makes exactly two gate calls before its lock, and never sleeps there
     src = open(os.path.join(ROOT, "tools", "run_local_heavy.ps1"), encoding="utf-8-sig").read()
     before_lock = src[:src.index("# >>> LOCK-THEN-REREAD")]
-    assert before_lock.count("& $pythonExe $gate") == 2 and "Start-Sleep" not in before_lock
+    # the one pause there is the log line's own: at most 2 s for a line when another program holds the log open
+    say = before_lock[before_lock.index("function Say($msg) {"):]
+    say = say[:say.index("\n}")]
+    assert "$wait = 2.0" in say and say.count("Start-Sleep -Milliseconds 100") == 1
+    assert before_lock.count("& $pythonExe $gate") == 2 and "Start-Sleep" not in before_lock.replace(say, "")
     assert ed.WAIVER_CHILD_NAMES == frozenset({"conhost.exe"})
 
 
@@ -1908,3 +1934,122 @@ def test_lc_shadow_reads_a_waiver_as_not_blocked_and_flags_a_value_it_does_not_k
         hb.write_text(fresh + "\n" + line2 + "\n", encoding="utf-8")
         flags = ss.dispatch_shadow(sched, None, now, heartbeat=str(hb))["flags"]
         assert len(flags) == 1 and "a value this alarm does not know" in flags[0], (line2, flags)
+
+
+# ------------------------------------------------------------------ the extra run of one source (EXTRAS)
+XKEY = "extra-nyfed-1430Z-2026-11-12"                      # 2026-11-12 is a Thursday
+
+
+def _served():
+    """Every slot of 2026-11-12 is served, so a look has no slot to dispatch."""
+    d = [row(20, "2026-11-12T06:01:00Z", title="slot daily-06Z-2026-11-12", event="workflow_dispatch"),
+         row(10, "2026-11-11T06:30:00Z", title="cron 0 6 * * *")]
+    h = [row(22, "2026-11-12T12:01:00Z", title="slot heavy-12Z-2026-11-12", event="workflow_dispatch"),
+         row(21, "2026-11-12T03:01:00Z", title="slot heavy-03Z-2026-11-12", event="workflow_dispatch"),
+         row(12, "2026-11-11T18:00:00Z", title="cron 0 12 * * *"), row(11, "2026-11-11T09:00:00Z", title="cron 0 3 * * *")]
+    return d, h
+
+
+@pytest.mark.parametrize("now, sent", [
+    ("2026-11-12T14:29:00Z", False), ("2026-11-12T14:30:00Z", True), ("2026-11-13T02:29:00Z", True),
+    ("2026-11-13T02:30:00Z", False)])
+def test_extra_run_is_sent_in_its_time_only(tmp_path, monkeypatch, now, sent):
+    monkeypatch.setattr(ed, "LIST_WAIT_S", 0)
+    gh = FakeGh(*_served())
+    assert _disp(tmp_path, gh, now=T(now)).look() == 0
+    assert gh.sent == ([(H, {"source": "nyfed"})] if sent else [])
+
+
+def test_extra_run_is_not_sent_at_a_weekend(tmp_path):
+    d = _disp(tmp_path, FakeGh())
+    listed = {D: [], H: []}
+    assert d.open_extra(listed, {}, T("2026-11-13T15:00:00Z")) and d.open_extra(listed, {}, T("2026-11-14T01:00:00Z"))
+    assert not d.open_extra(listed, {}, T("2026-11-14T15:00:00Z")) and not d.open_extra(listed, {}, T("2026-11-15T15:00:00Z"))
+
+
+def test_a_slot_goes_before_the_extra_run(tmp_path, monkeypatch):
+    monkeypatch.setattr(ed, "LIST_WAIT_S", 0)
+    d0, h0 = _served()
+    gh = FakeGh(d0, h0[1:])                                # the 12Z slot is still open
+    _disp(tmp_path, gh, now=T("2026-11-12T14:40:00Z")).look()
+    assert gh.sent == [(H, {"slot": "heavy-12Z-2026-11-12"})]
+
+
+@pytest.mark.parametrize("kw", [{"lock": True}, {"running": True}])
+def test_extra_run_waits_for_a_desktop_pass_and_is_sent_after_it(tmp_path, monkeypatch, kw):
+    monkeypatch.setattr(ed, "LIST_WAIT_S", 0)
+    gh = FakeGh(*_served())
+    d = _disp(tmp_path, gh, now=T("2026-11-12T14:30:00Z"), **kw)
+    d.look()
+    assert gh.sent == [] and not os.path.exists(d.paths["marker"]), "nothing is held for the extra run"
+    _disp(tmp_path, gh, now=T("2026-11-12T20:00:00Z")).look()
+    assert gh.sent == [(H, {"source": "nyfed"})]
+
+
+def test_extra_run_waits_for_an_unfinished_run(tmp_path):
+    d0, h0 = _served()
+    gh = FakeGh(d0, [row(30, "2026-11-12T14:00:00Z", status="in_progress", conclusion="", title="cron 0 12 * * *")] + h0)
+    _disp(tmp_path, gh, now=T("2026-11-12T14:30:00Z")).look()
+    assert gh.sent == []
+
+
+@pytest.mark.parametrize("ok", [True, False])
+def test_extra_run_is_sent_once_for_a_day(tmp_path, monkeypatch, ok):
+    monkeypatch.setattr(ed, "LIST_WAIT_S", 0)
+    gh = FakeGh(*_served(), dispatch_ok=ok)
+    d = _disp(tmp_path, gh, now=T("2026-11-12T14:30:00Z"))
+    d.look()
+    assert d.load_state()["slots"][XKEY]["sent"] == 1
+    gh.lists[H] = _served()[1]                             # not listed, and the group is empty
+    _disp(tmp_path, gh, now=T("2026-11-12T16:00:00Z")).look()
+    assert len(gh.sent) == 1
+
+
+@pytest.mark.parametrize("created, sent", [("2026-11-12T14:31:00Z", False), ("2026-11-12T13:00:00Z", True)])
+def test_a_listed_run_of_the_source_counts_when_the_state_is_lost(tmp_path, monkeypatch, created, sent):
+    monkeypatch.setattr(ed, "LIST_WAIT_S", 0)
+    d0, h0 = _served()
+    mine = row(31, created, event="workflow_dispatch", title="manual source=nyfed force=false", conclusion="cancelled")
+    gh = FakeGh(d0, [mine] + h0)
+    _disp(tmp_path, gh, now=T("2026-11-12T16:00:00Z")).look()
+    assert len(gh.sent) == int(sent)
+
+
+def test_the_gate_does_not_know_the_extra_time_and_waits_only_for_its_run():
+    d0, h0 = _served()
+    now = T("2026-11-12T14:35:00Z")
+    settled = {20, 21, 22}
+    assert not g.assess({D: d0, H: h0}, now, settled=settled)[0]
+    run = row(31, "2026-11-12T14:30:30Z", event="workflow_dispatch", title="manual source=nyfed force=false",
+              status="in_progress", conclusion="")
+    assert g.assess({D: d0, H: [run] + h0}, now, settled=settled)[0]
+    assert g.run_slot(H, dict(run, status="completed", conclusion="success")) is None, "it never settles a slot"
+
+
+def _pick():
+    return next(s for s in _wf(H)["jobs"]["setup"]["steps"] if s.get("id") == "pick")["run"]
+
+
+def test_the_workflow_takes_every_extra_source_on_request_only():
+    from updater import registry
+    import json
+    lists = {k: json.loads(v) for k, v in re.findall(r"(?m)^\s*(ALL|EXTRA)='(\[[^']*\])'", _pick())}
+    assert set(lists["EXTRA"]) == {v[1] for v in ed.EXTRAS.values()} and not set(lists["EXTRA"]) & set(lists["ALL"])
+    assert set(lists["EXTRA"]) <= registry._paused_run_members(None)["updater-heavy.yml"]
+    by_id = {e["source_id"]: e for e in registry.load()["sources"]}
+    for wf, source, _t, _w in ed.EXTRAS.values():
+        assert wf == H and by_id[source]["live"] is True and "daily_at" in by_id[source]["release_calendar"]
+
+
+@pytest.mark.skipif(os.name != "posix", reason="runs the step's own shell script")
+@pytest.mark.parametrize("req, has, rc", [("", "unctad_ictgoods", 0), ("nyfed", "nyfed", 0), ("bundesbank", "bundesbank", 0),
+                                          ("nyfe", None, 1)])
+def test_the_pick_step_answers(tmp_path, req, has, rc):
+    out = tmp_path / "out"
+    out.touch()
+    done = subprocess.run(["bash", "-e", "-c", _pick().replace("${{ inputs.source }}", req)],
+                          env={**os.environ, "GITHUB_OUTPUT": str(out)}, capture_output=True, text=True, timeout=30)
+    assert done.returncode == rc, done.stdout + done.stderr
+    got = out.read_text()
+    assert (f'"{has}"' in got) if has else got == ""
+    assert ("nyfed" in got) is (req == "nyfed"), "the whole matrix never holds an extra source"

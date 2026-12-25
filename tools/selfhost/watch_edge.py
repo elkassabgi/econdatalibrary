@@ -23,6 +23,11 @@ Three checks, each a FAILURE when it cannot measure (a blind check is louder tha
      carry positive controls - buckets and the users database that are active every day (measured 8 of
      8 days, NUMBERS) - and no activity for a control means the check is BLIND, never "zero writes".
 
+  4. THE SERVICE WATCH RUNS (api/worker/src/serviceWatch.ts, a check every 10 minutes that mails by itself) -
+     /v1/watch-status must report the committed SERVICE_WATCH, no test fault left on, and a last tick under
+     WATCH_MAX_AGE_MIN minutes old, and fewer than WATCH_MAIL_TRIES mails that did not go out. A watch that stopped sends no mail about itself; this check does. The route
+     may be absent only while this checkout commits no watch.
+
 Plus one WARNING, never a failure: main has api/worker changes that the deployed commit lacks (deploys follow
 merges with a lag; the warning names the changed paths), or the compare could not run (named, never silent).
 A warning is printed (`WARN ...`) and, in GitHub Actions, written as a `::warning::` annotation, which
@@ -51,6 +56,8 @@ BUCKET = "econ-data"
 CONTROL_BUCKETS = ("hfdatalibrary-data", "ipdatalibrary")      # active every day, measured 2026-09-24
 WINDOW_DAYS = 30
 FRESH_HOURS = 48
+WATCH_MAIL_TRIES = 3                    # tries of the service watch to send a mail, none known to have gone out
+WATCH_MAX_AGE_MIN = 45                  # four ticks and the 60 s that the edge keeps the answer
 UA = "econdatalibrary-selfhost-watch/1.0"
 # R2 operations that do not write. Everything else (incl. a FAILED write attempt) counts as a write.
 R2_READ_ACTIONS = frozenset({"GetObject", "HeadObject", "HeadBucket", "ListBuckets", "GetBucket",
@@ -94,6 +101,7 @@ def committed_config(path: str = WRANGLER) -> dict:
     return {"forward": forward_raw == "on",
             "edge_state": "users" if (forward_raw == "on" or state_raw == "users") else "econ",
             "forward_raw": forward_raw, "edge_state_raw": state_raw, "soak": "SOAK" in v,
+            "watch": v.get("SERVICE_WATCH", ""),
             "econ_d1_ids": [ids["CATALOG"], ids["CATALOG_CLIMATE"]], "users_d1_id": ids["USERS"],
             "account_id": cfg.get("account_id") or cfg.get("limits", {}).get("account_id", "")}
 
@@ -163,6 +171,34 @@ def check_status(edge: str, want: dict, status: tuple[int, object] | None = None
                    f"404 (deployed commit {_show(commit)})")
     if want.get("soak"):
         bad.append("api/worker/wrangler.toml commits SOAK: that variable belongs to wrangler.soak.toml only")
+    return bad
+
+
+def check_watch(edge: str, want: dict, now: dt.datetime) -> list[str]:
+    """Check 4. The state "down" is not a failure here: the watch mails that itself. When its mail does not go out, nobody
+    is told by it, so that IS a failure here: this check mails by another way."""
+    if not want.get("watch"):
+        return []
+    code, body = get_json(edge + "/v1/watch-status")
+    if code != 200 or not isinstance(body, dict):
+        return [f"/v1/watch-status: HTTP {code}: nothing shows that the service watch runs"]
+    bad = []
+    if body.get("watch") != want["watch"]:
+        bad.append(f"deployed edge has SERVICE_WATCH={_show(body.get('watch'))}, this checkout commits {want['watch']!r}")
+    if body.get("test") is not False:
+        bad.append("SERVICE_WATCH_TEST is still set: the watch reports a test fault and cannot say \"working again\"")
+    tries = body.get("mail_tries")
+    if body.get("record") == "ok" and (not isinstance(tries, int) or tries >= WATCH_MAIL_TRIES):
+        bad.append(f"the mail of the service watch does not go out ({_show(tries)} tries, state "
+                   f"{_show(body.get('state'))}). After the repair, one test mail (SERVICE_WATCH_TEST) ends this message")
+    try:
+        last = dt.datetime.fromisoformat(str(body.get("last_tick")).replace("Z", "+00:00"))
+        age = (now - last).total_seconds() / 60
+    except (ValueError, TypeError):
+        return bad + [f"the service watch has no record of a tick (record {_show(body.get('record'))})"]
+    if not -5 <= age <= WATCH_MAX_AGE_MIN:
+        bad.append(f"the last tick of the service watch was {age:.0f} minutes ago (limit {WATCH_MAX_AGE_MIN}): it does "
+                   "not run, or it cannot write its record")
     return bad
 
 
@@ -313,6 +349,7 @@ def main(argv: list[str] | None = None, now: dt.datetime | None = None) -> int:
     failures += [f"UP: {m}" for m in check_up(a.edge, now)]
     status = read_status(a.edge)                  # ONE answer for the status check and the compare (R1507)
     failures += [f"STATUS: {m}" for m in check_status(a.edge, want, status)]
+    failures += [f"WATCH: {m}" for m in check_watch(a.edge, want, now)]
     if a.no_writes_since:
         try:
             t0 = parse_t0(a.no_writes_since)

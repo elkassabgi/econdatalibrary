@@ -8,6 +8,7 @@ import os
 import sqlite3
 import sys
 import types
+import zipfile
 
 import pyarrow as pa
 import pyarrow.parquet as pq
@@ -109,15 +110,19 @@ class _Eia(_Rig):
             k: {"last_updated": s, "accessURL": k} for k, (s, _v) in self.published.items()})
         self.mp.setattr(ig, "download", lambda url, dest: self.down.append(url) or True)
 
-        def write_dataset(key, _zip, probe=False):
+        self.real_write = ig.write_dataset
+
+        def write_dataset(key, _zip, probe=False, before_replace=None):
             stamp, series = self.published[key]
             series = series if isinstance(series, dict) else dict.fromkeys(series, float(stamp))
             rows = [(k, y, v) for k, vs in series.items()
                     for y, v in (vs if isinstance(vs, list) else [(2020, vs), (2021, vs)])]
             if rows:
-                self.write(self.path(key), rows)
-            elif os.path.exists(self.path(key)):
-                os.remove(self.path(key))
+                new = self.path(key) + ".new"
+                self.write(new, rows)
+                if before_replace:
+                    before_replace(new)
+                os.replace(new, self.path(key))
             return {"n_obs": len(rows), "n_series": len(series), "n_categories": 0, "start": None, "end": None,
                     "bad_date": 0, "bad_val": 0, "freqs": {}}
         self.mp.setattr(ig, "write_dataset", write_dataset)
@@ -192,16 +197,16 @@ def test_eia_a_file_that_is_not_the_stored_one_is_downloaded_again(eia):
     assert eia.run() == ("ok", ["A", "B"], ["eia:A.x", "eia:A.y", "eia:B.x"])
 
 
-def test_eia_a_broken_replacement_of_an_owed_part_is_not_reported(eia, monkeypatch):
-    """write_dataset writes in place: after a break the file is not the stored one, so nothing is read from it."""
+def test_eia_a_broken_replacement_of_an_owed_part_leaves_its_report(eia, monkeypatch):
+    """The stored file is untouched after a break, and its CSVs are still owed."""
     eia.dies()
     eia.published["A"] = ("2", ["A.x", "A.y"])
 
-    def broken(_key, _zip):
+    def broken(_key, _zip, before_replace=None):
         raise OSError("planted")
     with monkeypatch.context() as m:
         m.setattr(eia.mod.ig, "write_dataset", broken)
-        assert eia.run() == ("partial", ["A"], ["eia:B.x"])
+        assert eia.run() == ("partial", ["A"], ["eia:A.x", "eia:A.y", "eia:B.x"])
     assert eia.run() == ("ok", ["A"], ["eia:A.x", "eia:A.y"])
 
 
@@ -322,6 +327,16 @@ def test_eia_a_removed_series_changes_the_table_that_held_it(eia, capsys):
     assert "1 catalogue ids have no row any more" in capsys.readouterr().out
 
 
+def test_eia_an_owed_id_that_has_no_row_in_the_next_file_is_still_reported(eia):
+    """A pass changed A.y and was killed before its CSV step; the next file has no A.y. Its CSV is still owed, with the old
+    date: the derive then fails by name. Nobody would know if the id were left out."""
+    _eia_settled(eia, {"A.x": 1, "A.y": 1}, ["A.x", "A.y"])
+    eia.published["A"] = ("2", {"A.x": 1, "A.y": 2})
+    assert eia.mod.update(None, None).changed_keys == {"A.y": "2021-01-01"}
+    eia.published["A"] = ("3", {"A.x": 1})
+    assert eia.mod.update(None, None).changed_keys == {"A.y": "2021-01-01"}
+
+
 def test_eia_the_date_of_a_table_is_that_of_its_newest_series(eia):
     _eia_settled(eia, {"A.t.1": 1, "A.t.2": [(2010, 1)]}, ["A.t"])
     eia.published["A"] = ("2", {"A.t.1": 1, "A.t.2": [(2010, 5)]})
@@ -406,26 +421,6 @@ def test_eia_the_retry_queue_that_does_not_get_the_lock_leaves_the_ids(eia, monk
     assert [r["series_id"] for r in eia.state.csv_retries("eia")] == ["eia:A.x"]
 
 
-@pytest.mark.parametrize("finished", [True, False])
-def test_eia_a_run_by_hand_leaves_no_old_file(eia, monkeypatch, finished):
-    """It drops the marks, so the next pass would take a left .old for the whole file and put it over the new one."""
-    _eia_settled(eia, {"A.x": 1, "A.y": 1})
-    old = eia.path("A") + ".old"
-    with open(eia.path("A"), "rb") as f:
-        whole = f.read()
-    with open(old, "wb") as f:
-        f.write(b"older" if finished else whole)
-    if not finished:
-        with open(eia.path("A"), "wb") as f:
-            f.write(b"half")
-        with open(os.path.join(eia.dir, "_manifest_updated.json"), "w", encoding="utf-8") as f:
-            json.dump({"A": "1", eia.mod.CSV_DONE: {}}, f)
-    eia.mod.replaced_by_hand("A")
-    assert not os.path.exists(old)
-    with open(eia.path("A"), "rb") as f:
-        assert f.read() == whole
-
-
 @pytest.mark.parametrize("fault", ["breaks", "0 rows"])
 def test_eia_a_replacement_that_fails_leaves_the_old_file(eia, monkeypatch, fault):
     _eia_settled(eia, {"A.x": 1, "A.y": 1})
@@ -434,9 +429,7 @@ def test_eia_a_replacement_that_fails_leaves_the_old_file(eia, monkeypatch, faul
     eia.published["A"] = ("2", {})
     with monkeypatch.context() as m:
         if fault == "breaks":
-            def broken(key, _zip):
-                with open(eia.path(key), "wb") as f:
-                    f.write(b"half")
+            def broken(key, _zip, before_replace=None):
                 raise OSError("planted")
             m.setattr(eia.mod.ig, "write_dataset", broken)
             assert eia.run()[0] == "partial"
@@ -446,26 +439,74 @@ def test_eia_a_replacement_that_fails_leaves_the_old_file(eia, monkeypatch, faul
     with open(eia.path("A"), "rb") as f:
         assert f.read() == old
     eia.published["A"] = ("2", {"A.x": 1, "A.y": 2})
-    assert eia.run() == ("ok", ["A"], ["eia:A.x", "eia:A.y"])
+    assert eia.run() == ("ok", ["A"], ["eia:A.y"]), "the marks of the stored file are still right"
 
 
-def test_eia_after_a_hard_kill_the_whole_file_is_put_back(eia, monkeypatch):
-    """The process ended inside write_dataset: .old is the good file, the data file is a part of the new one."""
+@pytest.mark.parametrize("where, whole, reported", [
+    ("in the parse", "old", ["eia:A.y"]),
+    ("before the comparison", "old", ["eia:A.y"]),
+    ("between the marks and the replace", "old", ["eia:A.x", "eia:A.y"]),
+    ("after the replace", "new", ["eia:A.x", "eia:A.y"])])
+def test_eia_a_cut_at_any_step_leaves_a_whole_file_under_the_final_name(eia, monkeypatch, where, whole, reported):
+    """With the real write_dataset. The next pass reports every change, and never too little."""
+    from core import atomic
+    ig = eia.mod.ig
+
+    def download(url, dest):
+        eia.down.append(url)
+        os.makedirs(os.path.dirname(dest), exist_ok=True)
+        with zipfile.ZipFile(dest, "w") as z:
+            z.writestr("A.txt", "\n".join(json.dumps(
+                {"series_id": k, "name": k, "units": "u", "f": "A", "data": [["2020", v], ["2021", v]]})
+                for k, v in eia.published[url][1].items()))
+        return True
+    monkeypatch.setattr(ig, "write_dataset", eia.real_write)
+    monkeypatch.setattr(ig, "download", download)
     _eia_settled(eia, {"A.x": 1, "A.y": 1})
+    eia.published["A"] = ("2", {"A.x": 1, "A.y": 2})
+
+    def values():
+        t = pq.read_table(eia.path("A")).to_pydict()
+        return sorted(zip(t["series_id"], t["value"]))
+    seen = []
+
+    def stop(*_a, **_k):
+        seen.append(values())                                              # the old file is served until the replace
+        raise KeyboardInterrupt
+    real = atomic.atomic_replace
+
+    def replace(tmp, dest, *a, **k):
+        if dest != eia.path("A"):
+            return real(tmp, dest, *a, **k)
+        if whole == "new":
+            real(tmp, dest, *a, **k)
+        stop()
+    with monkeypatch.context() as m:
+        if where == "in the parse":
+            m.setattr(ig, "parse_obs_date", stop)
+        elif where == "before the comparison":
+            m.setattr(eia.mod, "_compared", stop)
+        else:
+            m.setattr(atomic, "atomic_replace", replace)
+        with pytest.raises(KeyboardInterrupt):
+            eia.mod.update(None, None)
+    want = [("A.x", 1.0)] * 2 + [("A.y", 1.0 if whole == "old" else 2.0)] * 2
+    assert seen == [want] and values() == want
+    assert eia.run() == ("ok", ["A"], reported)
+    assert values() == [("A.x", 1.0)] * 2 + [("A.y", 2.0)] * 2
+
+
+def test_eia_a_new_file_with_missing_rows_does_not_replace_the_stored_one(eia, monkeypatch, tmp_path):
+    ig = eia.mod.ig
+    os.makedirs(ig.META, exist_ok=True)
+    eia.write(eia.path("A"), [("A.x", 2020, 1)])
     with open(eia.path("A"), "rb") as f:
         old = f.read()
-    os.replace(eia.path("A"), eia.path("A") + ".old")
-    with open(eia.path("A"), "wb") as f:
-        f.write(b"half")
-    with open(os.path.join(eia.dir, "_manifest_updated.json"), "w", encoding="utf-8") as f:
-        json.dump({"A": "1", eia.mod.CSV_DONE: {}}, f)
-    eia.published["A"] = ("2", {"A.x": 1, "A.y": 2})
-    with monkeypatch.context() as m:
-        m.setattr(eia.mod.ig, "write_dataset", lambda key, _zip: (_ for _ in ()).throw(OSError("planted")))
-        assert eia.run()[0] == "partial"
+    monkeypatch.setattr(ig, "_parse_dataset", lambda _z, writer, _m: {"n_obs": 5})         # and nothing was written
+    with pytest.raises(OSError, match="0 rows in the new file, 5 were parsed"):
+        eia.real_write("A", str(tmp_path / "x.zip"))
     with open(eia.path("A"), "rb") as f:
         assert f.read() == old
-    assert eia.run() == ("ok", ["A"], ["eia:A.x", "eia:A.y"])
 
 
 @pytest.mark.parametrize("fault", ["comparison", "old file"])
@@ -599,6 +640,125 @@ def test_the_note_of_a_drain_crash_shows_no_request_query(fed, monkeypatch, caps
     assert "Planted0" not in out and "Planted0" not in note
 
 
+def _drain_line(fed):
+    [row] = [r for r in health.assess(store=fed.state)["sources"] if r["source"] == "fed_board"]
+    return [a for a in row["attention"] if a.startswith("CSV RETRY DRAIN: last crash")]
+
+
+def test_a_crash_of_the_retry_drain_is_shown_until_a_drain_ran_to_its_end(fed, monkeypatch):
+    fed.state.enqueue_csv_retry("fed_board", ["fed_board:A:old"], "legacy")
+
+    def change(n):                                               # a new release, so that the csv phase runs
+        fed.published["A"] = (f"h{n}", ["x", "y"])
+        return fed.run()[0]
+    with monkeypatch.context() as m:
+        m.setattr(orchestrate, "_drain_derive_and_book", lambda *a, **k: 1 / 0)
+        assert change(1) == "ok"
+        [line] = _drain_line(fed)                                # crash today
+        assert "ZeroDivisionError: division by zero; since then 0 drains" in line and "1 ids still wait" in line
+        assert change(2) == "ok"
+        [line] = _drain_line(fed)                                # crash two days in a row
+        assert "(2 crashes, the first " in line
+    with monkeypatch.context() as m:                             # the drain does not run at all
+        m.setenv("AQUEDUCT_RUN_LOCATION", "cloud")
+        assert fed.run()[0] == "no_change"
+        assert _drain_line(fed) == [line]
+    assert change(3) == "ok"                                     # recovery
+    assert _drain_line(fed) == [] and fed.state.csv_retries("fed_board") == []
+
+
+def test_each_pass_counts_a_drain_that_its_budget_stopped(fed, monkeypatch):
+    fed.state.enqueue_csv_retry("fed_board", ["fed_board:A:old"], "legacy")
+    fed.state.note_csv_drain_crash("fed_board", "planted")
+    monkeypatch.setattr(orchestrate, "_drain_derive_and_book", lambda u, b, s, ids, _m: ([], set(ids), True, list(ids)))
+    seen = []
+    for n in (1, 2, 3):
+        fed.published["A"] = (f"h{n}", ["x", "y"])
+        assert fed.run()[0] == "ok"
+        seen.append([r["quiet"] for r in fed.state.csv_drain_crashes()])
+    assert seen == [[1], [2], []]
+
+
+def test_a_crash_of_the_drain_after_the_unit_loop_is_shown(fed, monkeypatch):
+    from updater.state import CSV_DRAIN_ALL
+    assert fed.run()[0] == "ok"
+    fed.state.enqueue_csv_retry("fed_board", ["fed_board:A:old"], "legacy")
+    monkeypatch.setattr(orchestrate, "_r2_mirror_gate", lambda *a, **k: None)
+
+    def not_due():                               # the source did nothing in this pass, so the drain after the loop takes it
+        fed.made = []
+        assert orchestrate.run_once(sources=["fed_board"], store=fed.state, blob=object()) == []
+        return [r["source_id"] for r in fed.state.csv_drain_crashes()], fed.made
+    with monkeypatch.context() as m:
+        m.setattr(orchestrate, "_drain_derive_and_book", lambda *a, **k: 1 / 0)
+        assert not_due() == (["fed_board"], [])                  # inside the turn of a source
+    assert len(_drain_line(fed)) == 1
+    with monkeypatch.context() as m:
+        m.setattr(orchestrate, "_drain_rotation_day", lambda: 1 / 0)
+        assert not_due() == ([CSV_DRAIN_ALL, "fed_board"], [])   # outside any turn
+    assert not_due() == ([], ["fed_board:A:old"])
+    assert fed.state.csv_retries("fed_board") == []
+
+
+@pytest.mark.parametrize("fault, t0", [("once", True), ("always", True), ("always", False)])
+def test_a_crash_that_the_state_does_not_take_is_recorded_at_the_end_or_ends_the_pass_with_an_error(
+        fed, monkeypatch, capsys, fault, t0):
+    from core import coverage_dates
+    from updater.state import StateStore
+    assert fed.run()[0] == "ok"
+    monkeypatch.setattr(orchestrate, "_r2_mirror_gate", lambda *a, **k: None)
+    monkeypatch.setattr(orchestrate, "_catalogue_file", lambda: 1 / 0)       # no date is owed here, so nobody asks for it
+    monkeypatch.setattr(coverage_dates, "active", lambda: t0)
+    monkeypatch.setattr(orchestrate, "_drain_derive_and_book", lambda *a, **k: 1 / 0)
+    fed.state.enqueue_csv_retry("fed_board", ["fed_board:A:old"], "legacy")
+
+    def no(*a):
+        raise OSError("planted: the state is locked")
+    monkeypatch.setattr(*((fed.state, "note_csv_drain_crash", no) if fault == "once" else
+                          (StateStore, "note_csv_drain_crash", no)))
+    capsys.readouterr()
+
+    def go():
+        return orchestrate.run_once(sources=["fed_board"], store=fed.state, blob=object())
+    if fault == "always" and t0:
+        real = orchestrate._record_drain_crashes_again
+        # a unit that this pass did: its line must be in the log all the same
+        monkeypatch.setattr(orchestrate, "_record_drain_crashes_again", lambda st: (
+            sys._getframe(1).f_locals["results"].append(("fed_board/planted", "ok")), real(st))[1])
+        with pytest.raises(SystemExit, match="RUN FAILURE: the csv retry drain crashed for 1 source"):
+            go()
+    else:
+        assert go() == []
+    out = capsys.readouterr().out
+    assert "could NOT be recorded" in out and ("NOT ON RECORD" in out) is (fault == "always")
+    assert ("  ok               fed_board/planted" in out) is (fault == "always" and t0)
+    assert [r["source_id"] for r in fed.state.csv_drain_crashes()] == (["fed_board"] if fault == "once" else [])
+    assert orchestrate._DRAIN_UNRECORDED == {}
+
+
+@pytest.mark.parametrize("where, line", [("_drain_derive_and_book", "csv retry drain FAILED for fed_board - "),
+                                         ("_drain_rotation_day", "csv retry drain after the unit loop FAILED - ")])
+def test_the_leftover_drain_shows_no_request_query(fed, monkeypatch, capsys, where, line):
+    """Both lines go to the public log; the record of the crash goes to health and to the mail."""
+    assert fed.run()[0] == "ok"
+    monkeypatch.setattr(orchestrate, "_r2_mirror_gate", lambda *a, **k: None)
+    fed.state.enqueue_csv_retry("fed_board", ["fed_board:A:old"], "legacy")
+    value = "Planted0" * 40                     # longer than each cut, so the rule must come before the cut
+
+    def crash(*_a, **_k):
+        raise RuntimeError(f"GET https://api.example.org/x?key={value} no answer")
+    with monkeypatch.context() as m:
+        m.setattr(orchestrate, where, crash)
+        capsys.readouterr()
+        assert orchestrate.run_once(sources=["fed_board"], store=fed.state, blob=object()) == []      # it is not due
+    out = capsys.readouterr().out
+    assert f"{line}RuntimeError('GET https://api.example.org/x?[query removed] no answer')" in out
+    [row] = fed.state.csv_drain_crashes()
+    assert row["reason"] == ("RuntimeError" if where == "_drain_rotation_day" else
+                             "RuntimeError: GET https://api.example.org/x?[query removed] no answer")
+    assert "Planted0" not in out
+
+
 def test_fed_board_a_broken_release_does_not_take_the_csvs_of_the_others(fed):
     fed.published["B"] = ("h1", [])
     assert fed.run() == ("partial", ["A", "B"], ["fed_board:A:x", "fed_board:A:y"])
@@ -667,7 +827,7 @@ def test_ilostat_a_quiet_pass_settles_the_stamps(ilo):
     assert ilo.run() == ("ok", list("ABCDE"), _ilo_ids("ABCDE"))
     assert ilo.file("_toc_vintages.json") == {}
     assert ilo.run() == ("no_change", [], [])
-    assert ilo.file("_toc_vintages.json") == {k: "1" for k in "ABCDE"} and ilo.mod.current_vintage(None)
+    assert ilo.file("_toc_vintages.json") == {k: "1 n=2" for k in "ABCDE"} and ilo.mod.current_vintage(None)
 
 
 def test_ilostat_a_new_runner_downloads_the_owed_indicators_first(ilo):
@@ -730,6 +890,96 @@ def test_ilostat_a_broken_replacement_of_an_owed_indicator_is_not_reported(ilo, 
         m.setattr(ilo.mod.ig, "process_one", broken)
         assert ilo.run() == ("partial", ["A"], _ilo_ids("BCDE"))
     assert ilo.run() == ("ok", ["A"], ["ilostat:A"])
+
+
+def _ilo_empties(ilo, *ids):
+    """ILO's list says 0 rows for `ids`, with a new stamp, and its file has none."""
+    real = ilo.mod.ig.process_one
+    ilo.mp.setattr(ilo.mod.ig, "read_toc", lambda: [
+        {"id": k, "last.update": v, "n.records": 0 if k in ids else 2} for k, v in ilo.published.items()])
+
+    def process_one(ds):
+        if ds["id"] not in ids:
+            return real(ds)
+        ilo.down.append(ds["id"])
+        return ds["id"], 0, 0, 0, "empty", None, None, 0, 0.1
+    ilo.mp.setattr(ilo.mod.ig, "process_one", process_one)
+    for k in ids:
+        ilo.published[k] = "9"
+
+
+def _bytes(path):
+    with open(path, "rb") as f:
+        return f.read()
+
+
+def test_ilostat_an_owed_indicator_that_falls_to_no_rows_gets_its_csvs_from_the_stored_file(ilo, capsys):
+    ilo.dies()
+    before = _bytes(ilo.path("A"))
+    _ilo_empties(ilo, "A")
+    assert ilo.run() == ("ok", ["A"], _ilo_ids("ABCDE"))
+    assert _bytes(ilo.path("A")) == before, "the stored file stays"
+    assert "A: ILO's list says 0 rows, and its CSVs are owed - they are made from the stored file" in capsys.readouterr().out
+    assert ilo.run() == ("no_change", [], []) and ilo.file("_toc_vintages.json")["A"] == "9 n=0"
+
+
+def test_ilostat_that_debt_stays_when_the_csv_step_is_lost(ilo):
+    ilo.dies()
+    _ilo_empties(ilo, "A")
+    ilo.dies()
+    assert "A" in ilo.pending() and "A" not in ilo.file("_toc_vintages.json") and ilo.mod.current_vintage(None) is None
+    assert ilo.run() == ("ok", [], _ilo_ids("ABCDE"))
+
+
+@pytest.mark.parametrize("how", ["no rows", "not in the list"])
+def test_ilostat_a_debt_whose_file_is_not_here_is_named_until_it_is(ilo, monkeypatch, how):
+    ilo.run()
+    ilo.published["A"] = "2"
+    ilo.dies()                                                           # A is owed
+    ilo.another_runner()
+    if how == "no rows":
+        _ilo_empties(ilo, "A")
+    else:
+        del ilo.published["A"]
+    for _ in range(2):
+        status, _down, made = ilo.run()
+        assert (status, made) == ("partial", []) and "A" in ilo.state.get_unit("ilostat", "_all")["last_error"]
+        assert list(ilo.file(_csv_pending.FILE)["unmade"]) == ["A"] and ilo.mod.current_vintage(None) is None
+    monkeypatch.setattr(_csv_pending, "not_the_stored_file", lambda p: "")
+    assert ilo.run()[::2] == ("ok", ["ilostat:A"])
+    assert ilo.run()[::2] == ("no_change", []) and "unmade" not in ilo.file(_csv_pending.FILE)
+
+
+def test_ilostat_a_debt_that_left_the_list_gets_its_turn_when_every_pass_spends_its_budget(ilo, monkeypatch):
+    ilo.run()
+    ilo.published["A"] = "2"
+    ilo.dies()                                                           # A is owed
+    ilo.another_runner()
+    del ilo.published["A"]
+    monkeypatch.setattr(_csv_pending, "_bring_here", lambda p: "")
+    ilo.budget, made = 1, []
+    for v in ("3", "4", "5"):
+        ilo.published = {k: v for k in "BCDE"}                           # more work than a pass can do
+        made += ilo.run()[2]
+    assert "ilostat:A" in made and "unmade" not in ilo.file(_csv_pending.FILE)
+    assert len(made) > 1, "the others get their turn too"
+
+
+def test_ilostat_a_failed_download_does_not_lose_the_debt_of_a_later_empty_table(ilo, monkeypatch):
+    ilo.dies()
+    ilo.published["A"] = "2"
+    with monkeypatch.context() as m:
+        m.setattr(ilo.mod.ig, "process_one", lambda ds: (_ for _ in ()).throw(OSError("planted")))
+        assert ilo.run() == ("partial", [], _ilo_ids("BCDE"))
+    _ilo_empties(ilo, "A")
+    assert ilo.run() == ("ok", ["A"], ["ilostat:A"])
+
+
+def test_ilostat_an_empty_table_without_a_debt_makes_no_csv(ilo):
+    ilo.run()
+    ilo.run()
+    _ilo_empties(ilo, "A")
+    assert ilo.run()[1:] == (["A"], []) and ilo.file("_toc_vintages.json")["A"] == "9 n=0"
 
 
 # ---- noaa --------------------------------------------------------------------------------------------------------

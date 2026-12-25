@@ -171,10 +171,11 @@ def w(tmp_path, monkeypatch):
     monkeypatch.setattr(p, "in_backup_window", lambda _now: False)
     monkeypatch.setattr(p, "QUIET_FILE", str(tmp_path / "QUIET_PYTHON"))
     monkeypatch.setattr(p, "hang_limit", lambda _s: None)
-    monkeypatch.setattr(p, "LIMIT_MEASURED", "a test")
+    monkeypatch.setattr(p, "LIMIT_MEASURED", {"cbs_nl": "a test", "gus_dbw": "a test"})
     for src in p.SOURCES:
         (tmp_path / "work" / src).mkdir(parents=True)
         (tmp_path / "work" / src / "never_publish.txt").write_text("")
+    (tmp_path / "work" / "ENABLED").write_text("")
     yield W()
     writer_lock.release("publish_cbs_nl")
     writer_lock.release("publish_gus_dbw")
@@ -501,20 +502,40 @@ def test_a_small_table_has_a_limit_too(w, rows, changed, rc):
 
 def test_nothing_is_uploaded_before_the_limit_is_measured_and_the_list_of_a_person_exists(w, monkeypatch):
     w.local("T", MORE), w.served("T", BASE), w.catalogue("T")
-    monkeypatch.setattr(p, "LIMIT_MEASURED", "")
+    monkeypatch.setattr(p, "LIMIT_MEASURED", {"gus_dbw": "a test"})          # the line of another source does not count
     with pytest.raises(SystemExit, match="not measured"):
         w.run("--apply")
     assert w.run() == 0, "a dry run is how it is measured"
-    monkeypatch.setattr(p, "LIMIT_MEASURED", "a test")
+    monkeypatch.setattr(p, "LIMIT_MEASURED", {"cbs_nl": "a test", "gus_dbw": "a test"})
     (w.work / "cbs_nl" / "never_publish.txt").unlink()
     with pytest.raises(SystemExit, match="never_publish"):
         w.run("--apply")
     assert w.store.log == []
 
 
-def test_the_shipped_limit_is_not_measured_yet():
-    """Change this test in the commit that sets the limit: LIMIT_MEASURED names the dry run and its output."""
-    assert p.LIMIT_MEASURED == ""
+@pytest.mark.parametrize("source", ["cbs_nl", "gus_dbw"])
+def test_an_upload_by_hand_needs_the_ENABLED_file_too_and_a_rollback_does_not(w, source):
+    if source == "cbs_nl":
+        w.local("T", MORE), w.served("T", BASE), w.catalogue("T")
+        old = w.store.o[w.pk("T")]["b"]
+        assert w.run("--apply") == 0 and w.last("T")["state"] == "PUBLISHED"
+        w.store.log.clear()
+    w.source = source
+    (w.work / "ENABLED").unlink()
+    with pytest.raises(SystemExit, match="no ENABLED file"):
+        w.run("--apply")
+    assert w.store.log == []
+    if source == "cbs_nl":
+        assert w.run() == 0, "a dry run needs no file"
+        assert w.run("--rollback", "T", "--apply") == 0 and w.store.o[w.pk("T")]["b"] == old
+
+
+def test_the_shipped_limit_is_the_measured_one():
+    """A change of a limit needs a new dry run: LIMIT_MEASURED names it, and this test changes in the same commit. gus_dbw
+    was not measured, so it is not uploaded."""
+    assert list(p.LIMIT_MEASURED) == ["cbs_nl"]
+    assert p.LIMIT_MEASURED["cbs_nl"].startswith("dry run of 2026-12-24")
+    assert (p.MAX_CHANGED, p.MIN_CHANGED, p.SMALL_SHARE) == (0.20, 100, 0.50)
 
 
 def test_the_receipt_holds_the_publishers_stamp(w):
@@ -1116,10 +1137,13 @@ def at(clock, day="2027-01-12"):
 
 
 @pytest.fixture
-def t0(rnd, tmp_path, monkeypatch):
+def t0(rnd, tmp_path, monkeypatch, live_checkout):
     """rnd on the day after T0, at 09:00 in Chicago. `held` = was the writer lock held, for each access of the store."""
     from core import catalog_path, cutover
     from econdl import _catalog
+    from tools import catalog_table_grain as g
+    rnd.data = live_checkout / "data" / "clean_full"                  # after T0 the lock is given for the live store only
+    monkeypatch.setattr(g, "STORE", str(rnd.data))
     rnd.catalogue("A", "B")                                           # before the flag: then it is an ordinary file still
     with open(cutover.FLAG_PATH, "w") as f:
         f.write("x")
@@ -1488,7 +1512,7 @@ def test_a_lock_that_another_program_holds_is_waited_for_and_then_left(t0, monke
 
         @contextlib.contextmanager
         def refused():
-            raise cutover.CutoverRefused("another process")
+            raise cutover.WriterLockHeld("another process")
             yield
         return refused()
     monkeypatch.setattr(catalog_path, "writer_lock", lock)
@@ -1497,6 +1521,17 @@ def test_a_lock_that_another_program_holds_is_waited_for_and_then_left(t0, monke
     else:
         assert t0.round() == 3 and sum(t0.naps) == p.WRITE_WAIT_S and "holds the writer lock" in t0.status()["ended_early"]
         assert not [n for n, _h in t0.held if n != "download"] and len(tries) == p.WRITE_WAIT_S // 30 + 1, "one table, then the end"
+
+
+def test_a_run_from_another_checkout_ends_at_once_with_the_true_reason(t0, monkeypatch):
+    """The real writer_lock() refuses here: no wait, nothing written, and the reason is not "another program"."""
+    from updater import blob
+    two_tables(t0)
+    monkeypatch.setattr(blob, "_code_root", lambda: str(t0.data / "a_worktree"))
+    assert t0.round() == 3 and t0.naps == []
+    why = t0.status()["ended_early"]
+    assert "NotLiveCheckout" in why and "holds the writer lock" not in why
+    assert not [n for n, _h in t0.held if n != "download"]
 
 
 @pytest.mark.parametrize("what", ["want", "local_heavy"])

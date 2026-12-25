@@ -86,6 +86,7 @@ from ..base import NO_STAMP, Result
 from ._common import Tally
 from ._common import cancellable_pool
 from ._csv_pending import CsvPending, csvs_wait
+from ._state_file import load_state
 from jobs import ingest_ons_uk as ig   # reuse catalog walk + THE key builder
 
 SOURCE = "ons_uk"
@@ -149,13 +150,7 @@ def current_vintage(unit) -> str | None:
 
 
 def _load_sidecar(out_dir) -> dict:
-    raw = blob.read_bytes(os.path.join(out_dir, SIDECAR))
-    if not raw:
-        return {}
-    try:
-        return json.loads(raw.decode("utf-8"))
-    except (ValueError, UnicodeDecodeError):
-        return {}
+    return load_state(out_dir, SIDECAR, SOURCE)
 
 
 def _save_sidecar(out_dir, data) -> None:
@@ -352,9 +347,11 @@ def update(unit, since) -> Result:
                     # retry from starving the rest of the catalog.
                     print(f"[ons_uk] {ds_id}: no rows — {err or 'parsed 0 rows from a real body'}",
                           flush=True)
-                    tally.empty_unit(
-                        f"{ds_id}: {str(err) or 'parsed 0 rows from a real body'} "
-                        f"(empty ON PURPOSE — structural would abort the source)")
+                    if err:                        # nothing was offered to fetch: no answer to judge
+                        tally.empty_unit(f"{ds_id}: {err}")
+                    else:
+                        tally.answered_empty(f"{ds_id}: parsed 0 rows from a real body",
+                                             blob.exists(os.path.join(out_dir, f"{ds_id}.parquet")))
                     continue
                 tbl = pa.table({
                     "series_key": pa.array(keys, pa.string()),

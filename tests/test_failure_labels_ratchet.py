@@ -59,7 +59,9 @@ METHODS = {"transient_unit", "structural_unit"}
 # (fix/cnb-api-fallback; the runs of 2026-12-12/13 read "1/1 sub-unit(s) transient-failed" with no cause).
 # 17 -> 14: 2026-12-23, three in-loop transient calls name their sub-unit: the gas of edgar_jrc, the
 # endpoint and year of unhcr, the indicator and page of worldbank_wdi (fix/missing-is-not-empty).
-BUDGET = 14
+# 13 -> 11: 2026-12-24, adb names the table and bcb the series of a transient request.
+# 11 -> 10: 2026-12-24, riksbank names the series of a transient request (the join of the two branches).
+BUDGET = 10
 
 
 class _Counter(ast.NodeVisitor):

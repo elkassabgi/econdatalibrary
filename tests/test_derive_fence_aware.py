@@ -145,6 +145,33 @@ def test_the_pool_path_ends_at_the_fence_not_behind_a_wedged_put(monkeypatch, al
     assert len(part["put_ids"]) < len(ids), "the queued ids ran after the trip"
 
 
+def test_a_put_that_ends_after_the_fence_keeps_its_id_in_the_retry_queue(monkeypatch, alarm, tmp_path):
+    """The CSV of a late PUT is served, but its dates can be noted after the last booking of the pass
+    (core/coverage_dates.py). The queue row is what makes the next pass derive it again."""
+    import types
+    from updater.state import StateStore
+    unit = types.SimpleNamespace(source_id="cnb", key="cnb/_all")
+    ids = ["cnb:late", "cnb:q1", "cnb:q2", "cnb:q3"]
+    monkeypatch.setenv("AQUEDUCT_DERIVE_WORKERS", "4")
+    monkeypatch.setattr(orchestrate, "_record_for_catalog_sync", lambda ids: None)
+    orchestrate._csv_misses("cnb"), orchestrate._csv_grain("cnb"), orchestrate._derive_width_kw("cnb")   # read the registry now
+    st = StateStore(str(tmp_path / "state.db"))
+    try:
+        st.enqueue_csv_retry("cnb", ids, "planted")
+        blob = _Blob(wedge={"late"}, wedge_s=3.0)
+        alarm(1.0)
+        cleared, refailed, stop, _reached = orchestrate._drain_derive_and_book(unit, blob, st, ids, {"budget_min": 0})
+        assert not any("late" in k for k in blob.put), "the control: the PUT still runs at the fence"
+        assert (sorted(cleared), refailed, stop) == (ids[1:], {"cnb:late"}, True)
+        until = time.monotonic() + 15
+        while not any("late" in k for k in blob.put) and time.monotonic() < until:
+            time.sleep(0.05)
+        assert any("late" in k for k in blob.put), "the control: it ended after the fence"
+        assert [r["series_id"] for r in st.csv_retries("cnb")] == ["cnb:late"]
+    finally:
+        st.close()
+
+
 def test_the_serial_path_lets_the_fence_through_instead_of_retrying(monkeypatch, alarm):
     monkeypatch.setenv("AQUEDUCT_DERIVE_WORKERS", "1")
     blob = _Blob(wedge={"wedged"}, wedge_s=10.0)

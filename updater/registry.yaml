@@ -68,17 +68,19 @@ sources:
   scripts:
   - jobs/ingest_adb_kidb.py
   strategy: sdmx_delta
-  strategy_reason: ADB KIDB is SDMX 3.0 and the matrix confirms startPeriod is accepted on the data URL; annual cadence makes
-    deltas cheap, so fetch only periods after each flow's max(obs_date) and merge per dataflow.
+  strategy_reason: ADB gives each of its 15 top tables whole in one request (15 requests, about 40 seconds), so every pass
+    reads all of them. Before 2026-12-24 only the newest year was asked, from an address that ADB has closed.
+  # HOLD until the day of the first whole pass, 2026-12-31 at the latest. That pass gives 41,373 series other values, and their
+  # units must go into the catalogue on the same day. So a person starts it (--source adb --force) with the units plan at hand,
+  # and then writes "cadence: monthly" here. With "annual" no normal pass takes adb before 2027-07.
   cadence: annual
+  data_cadence: annual
   refresh_cost: medium
   out_dir: adb
   review: true
   adapter:
-    vintage_signal: 'Date-tail per flow: append &startPeriod=<last_obs_year+1> to GET /v4/sdmx/data/{agency},{flow}/{freq}.{code}.?format=sdmx-csv.
-      No clean vintage/version feed is exposed, so re-pull at startPeriod=last_year for changed-flow safety; _dataflows.json
-      catalog cache detects newly added flows.'
-    since_param: startPeriod=<last_obs_year+1> on /v4/sdmx/data/{agency},{flow}/{freq}.{code}.
+    vintage_signal: none (ADB gives no edition date); every pass reads all tables
+    since_param: none; GET /api/v5/sdmx/data/ADB,DF_<TABLE>/A..?format=sdmx-csv for the 15 top tables
     out_paths_note: 'Multi-file: one parquet per dataflow at data/clean_full/adb/<FLOW>.parquet (~59) plus sidecars _dataflows.json,
       _economies.json, _empty/<FLOW>.txt. Empty flags can permanently suppress flows that later gain data - clear _empty on
       delta runs.'
@@ -169,20 +171,18 @@ sources:
   scripts:
   - jobs/ingest_bcb.py
   strategy: extend_by_date
-  strategy_reason: BCB SGS API natively accepts dataInicial/dataFinal (already used for the daily-406 fallback), so compute
-    max(obs_date) per series and fetch only newer rows - far better than the current skip-sid resume that never extends existing
-    series.
-  cadence: monthly
+  strategy_reason: every pass reads every series whole (73 in one request each, 9 daily ones in windows of 9 years, about 150
+    requests), because the bank also changes old values. Until 2026-12-24 only the last stored day was asked again, and
+    2,057 of 104,118 stored values were out of date.
+  cadence: daily
   refresh_cost: fast
   out_dir: bcb
   review: true
   adapter:
-    vintage_signal: 'Date-tail / always-fetch recent: per series read existing bcb.parquet max(obs_date), request dataInicial=max_date+1..today.
-      No upstream vintage feed; freshness is the date tail itself.'
-    since_param: dataInicial=<max_obs_date+1>&dataFinal=<today> on https://api.bcb.gov.br/dados/serie/bcdados.sgs.{sid}/dados?formato=json
-    out_paths_note: 'Single file: data/clean_full/bcb/bcb.parquet (~300 curated series). MUST add (series_key,obs_date) dedup
-      before append - current code appends with no dedup, so wiring deltas onto an existing series will duplicate unless dedup
-      is added (today only the skip-sid path avoids dupes).'
+    vintage_signal: none (the bank gives no edition date); every pass reads all series
+    since_param: none; https://api.bcb.gov.br/dados/serie/bcdata.sgs.{sid}/dados?formato=json, with dataInicial and dataFinal
+      (DD/MM/YYYY) only for a daily series
+    out_paths_note: 'Single file: data/clean_full/bcb/bcb.parquet, 82 series of the list in the fetcher; one write in a pass.'
     rate_note: No API key. Daily series reject full-history (HTTP 406) -> chunk into 9-year windows; 429 -> 60s sleep; 0.3s
       RATE between series.
     key_env: none
@@ -287,6 +287,22 @@ sources:
   strategy_reason: BEA GetData currently hardcodes Year=ALL but the API accepts specific Year values, so a date filter (Year=prior..current)
     IS feasible; read each group parquet's max(obs_date) and re-pull only recent years, merging into the group file.
   cadence: monthly
+  # The names in BEA's public calendar for the data sets that the fetcher refreshes (updater/release_calendar.py): due when a
+  # release is out and not read yet. Without it a release was read up to 25 days late (2026-12-23: the November figures).
+  release_calendar:
+    publisher: bea
+    releases:
+      Gross Domestic Product: monthly
+      Personal Income and Outlays: monthly
+      U.S. International Transactions and Investment Position: quarterly
+      U.S. Trade in Services Detailed Tables: yearly
+      Services Supplied Through Affiliates: yearly
+      # the sets that are refreshed since their keys name the table (updater/strategies/fetchers/_bea_rekeyed.py)
+      Gross Domestic Product by State and Personal Income by State: quarterly
+      GDP by County and Personal Income by County: yearly
+      Direct Investment by Country and Industry: yearly
+      Activities of U.S. Multinational Enterprises: yearly
+      Activities of U.S. Affiliates of Foreign Multinational Enterprises: yearly
   refresh_cost: medium
   out_dir: bea
   review: true
@@ -299,6 +315,12 @@ sources:
     out_paths_note: 'Multi-dir/multi-file: one parquet per table/cube under data/clean_full/bea/<dataset>/<group>.parquet
       (~600 files across 12 dataset dirs - NIPA 252, Regional 105, etc.). State in data/raw/bea/_done_groups.json; manifest
       data/raw/bea/catalog_manifest.json must pre-exist (this script does not build it).'
+    last_editions: 'Regional/PRGDP1-1 to PRGDP4-2-4 (19 tables, Puerto Rico GDP) are the LAST edition of BEA, of its release of
+      September 16, 2025, which says that BEA will no longer produce these statistics. The public zips have the
+      edition of July 31, 2024 (no 2023; older numbers for 2018-2022, and 12 of 2012-2017 in PRGDP2-2). Keep the stored
+      tables; never replace them from the zips. KNOWN FAULT: PRGDP1-3 lines 7, 15, 16, PRGDP2-3 line 15 and PRGDP4-1-3 line 6
+      hold 0 for each year 2013-2023 (55 rows); BEA shows (NA) for 2013-2022. Keep the numbers, not these zeros: they become
+      empty with the id repair.'
     rate_note: REQUIRES BEA_API_KEY (SystemExit if missing). BEA caps 100 req/min, 100MB/min, 30 err/min; in-code limiter
       holds <=85 req/min and <=70MB/min across 6 workers; 429/5xx backoff; error code 8 (volume quota) retried hard.
     key_env: BEA_API_KEY
@@ -491,6 +513,7 @@ sources:
       series_key, obs_date(date32), value(float64), freq. Note this writes WS_*.parquet into the SAME data/clean_full/bis
       dir that ingest_bis_cbs_lbs.py writes CBS.parquet/LBS.parquet to.'
 - source_id: bls
+  desktop_pass: big
   # data_cadence — MEASURED 2026-08-27: ce.parquet (CES, the store's freshest survey)
   # holds 38 distinct obs_date in the trailing 3 years = MONTHLY reference periods,
   # while `cadence: weekly` is only how often we POLL. Judged on the weekly clock the
@@ -583,8 +606,8 @@ sources:
   scripts:
   - jobs/ingest_boe.py
   strategy: extend_by_date
-  strategy_reason: The IADB CSV endpoint accepts a server-side Datefrom filter, so we can request only obs since last stored
-    date and append+dedup per prefix; the hardcoded DATETO is a vintage date to compute as today, not a real blocker.
+  strategy_reason: Since 2026-12-24 each pass asks each code in whole, because a request for the newest days cost the same and
+    never brought a correction of an older month. The server-side Datefrom filter is used only when the whole does not come.
   cadence: monthly
   refresh_cost: medium
   out_dir: boe
@@ -631,6 +654,7 @@ sources:
       each) under data/clean_full/boe. Schema: series_key, obs_date(date32), value(float64). Sidecars: <prefix>.titles.json
       (code->description), <prefix>.done (stats), _manifest.jsonl, _errors.log. Input: data/raw/boe/_series_codes.json.'
 - source_id: bundesbank
+  desktop_pass: small
   scripts:
   - jobs/ingest_bundesbank.py
   strategy: overwrite_if_changed
@@ -677,6 +701,7 @@ sources:
       BBFI1, BBFI3, BBBP1). Schema: series_key (format ''BBK:<flow>:<id=val:...>''), obs_date(date32), value(float64). Whole
       flow built in a Python list then pq.write_table (no streaming writer). _bundesbank_log.txt sidecar.'
 - source_id: cbs_nl
+  desktop_pass: big
   # CLOUD-INFEASIBLE - measured 133,914,690 rows in a single file (37713.parquet),
   # about 9.4 GB once decoded into Arrow. merge_and_write materialises the whole
   # existing parquet per call, so that is the peak for ONE merge against a 16 GB runner.
@@ -729,6 +754,7 @@ sources:
     - per-series files — one {tableId}.parquet per CBS table under data/clean_full/cbs_nl/ (~2180 files); huge tables flushed
       via {tableId}.part{i}.parquet + {tableId}.ckpt.json then concatenated into the final parquet and parts/ckpt removed.
 - source_id: census
+  desktop_pass: big
   # UPSTREAM RETIREMENT, 2026-09-24: `timeseries/govs` ("Public Sector: Public Sector Surveys") is being REMOVED by
   # the Census Bureau, which calls it the "old, duplicate API dataset"; next week's release completes its split into
   # seven survey-specific timeseries (publisher email, 2026-09-17; a crosswalk spreadsheet is offered). What that
@@ -1598,6 +1624,9 @@ sources:
   live: true   # promoted 2026-08-09: fetcher present, licence CONFIRMED cleared,
                 # current_vintage('_all') -> 'eia:29:88013ae02e284de2' (29/29 datasets)
   run_location: local
+  # A run takes about an hour (3,716.7 s, state copy of 2026-11-06), and many desktop passes have less than 90 minutes.
+  # Due only when the last success is 21.6 h old, so a pass that starts sooner leaves that hour to the other sources.
+  slot_day: false
   scripts:
   - jobs/ingest_eia.py
   strategy: bulk_snapshot_if_changed
@@ -1652,7 +1681,8 @@ sources:
   live: true
   # catalog_scope — DECLARED 2026-09-23. The store holds every series of Ember's ~72 published files
   # (18,810 distinct keys in the two long-format files alone); the catalogue serves a curated 60
-  # (ember:<A|M>:<metric>:<GEO>, resolved from yearly/monthly_full_release_long_format). A pass that
+  # (ember:<A|M>:<metric>:<GEO>, resolved from yearly/monthly_full_release_long_format; since 2026-12-24 Ember's
+  # release_generation_yearly/monthly_global files feed these two: jobs/ingest_ember.py RELEASE_FEEDS). A pass that
   # moves only uncatalogued series maps to zero and is COVERAGE, not a coherence failure. Paired with
   # merge-measured changed keys in '<file stem>:<series_key>' form, which _catalog_ids_for maps back
   # exactly. Adding this key does NOT change the source count (R347: no EXPECTED_SOURCE_COUNT bump).
@@ -1707,21 +1737,21 @@ sources:
   - jobs/ingest_epu.py
   strategy: overwrite_if_changed
   strategy_reason: Each policyuncertainty.com workbook is republished as a full Year/Month history (no since param) and all
-    ~22 feed a single combined parquet; re-pull all workbooks monthly and atomically overwrite (in-run (series_key,date) dedup
+    of them feed a single combined parquet; re-pull all workbooks monthly and atomically overwrite (in-run (series_key,date) dedup
     already exists).
   cadence: monthly
   refresh_cost: fast
   out_dir: epu
   review: true
   adapter:
-    vintage_signal: HEAD Last-Modified/Content-Length per workbook on the ~22 hard-coded policyuncertainty.com /media/*.xlsx
+    vintage_signal: HEAD Last-Modified/Content-Length per workbook on the 16 hard-coded policyuncertainty.com /media/*.xlsx
       URLs (poll to decide whether to re-pull); since output is a single combined file, simplest robust approach is to re-pull
       all workbooks on the monthly cadence and overwrite.
     since_param: n/a (full Year/Month workbook re-published; no since param)
     out_paths_note: 'Single file: data/clean_full/epu/epu.parquet (series_key EPU:{clean_colname}:{code}; All_Country uses
       EPU:epu:{country}, 1st-of-month). No raw cache, no per-country files. Side logs _epu_log.txt/_err.txt.'
-    rate_note: No API key. fetch = 3 attempts, 3s*attempt backoff, 60s timeout; 403/404 fatal-skip per URL. policyuncertainty.com
-      asset URLs occasionally change/redirect -> a dead URL silently drops that country.
+    rate_note: No API key. fetch = 3 attempts, 3s*attempt backoff, 60s timeout. policyuncertainty.com asset URLs
+      occasionally change; a dead URL makes the unit partial and the note names it.
     key_env: none
     confidence: high
     open_question: 'CRITICAL: main() early-exits when epu.parquet exists, so the monthly cadence adds NO new months without
@@ -1739,9 +1769,9 @@ sources:
       scheduled run re-downloads all workbooks and overwrites epu.parquet, capturing newly appended months. Per-(series_key,date)
       dedup already exists via the `seen` set, so re-pull is safe; only the overwrite needs enabling.'
     keys_or_blockers:
-    - No API key. User-Agent set; fetch does 3 attempts with 3s*attempt backoff, 60s timeout, treats 403/404 as fatal-skip
-      for that URL. policyuncertainty.com asset URLs occasionally change/redirect; a dead URL silently drops that country
-      (logged '-> not found'). License is 'free for academic use' only (NOT a reservable/commercial class) — relevant for
+    - No API key. User-Agent set; the job does 3 attempts with 3s*attempt backoff, 60s timeout. policyuncertainty.com asset
+      URLs occasionally change/redirect; a dead URL stops the job before it writes, and makes the updater's unit partial
+      with the address in its note. License is 'free for academic use' only (NOT a reservable/commercial class) — relevant for
       publishing.
     storage_layout:
     - 'Single Parquet: data/clean_full/epu/epu.parquet, columns series_key (EPU:{clean_colname}:{code}; All_Country file uses
@@ -2521,23 +2551,14 @@ sources:
     storage_layout:
     - 'single parquet data/clean_full/gti/gti.parquet; schema series_key, obs_date, value.'
 - source_id: ppi
-  upstream_verified:
-    latest_obs: '2022-12-31'
-    checked: '2026-07-29'
-    method: >-
-      Downloaded IEP's own PPI-Public-Release-Data-2023.xlsx on 2026-07-29 (1,066,392
-      bytes) and read its sheet list: Overview, 2022, 2021, ... 2010. The newest year
-      IEP publishes is 2022 and our newest observation is 2022-12-31, so we hold the
-      complete public release. The edition is named for its publication year, not its
-      data year, which is why "2023" in the filename sits above a 2022 data tail.
-      CAVEAT worth re-probing at expiry: the fetcher's URL is HARDCODED to this one
-      file, so a future IEP edition would not be discovered — this declaration is the
-      reminder to look, not a claim that looking is unnecessary.
+  # No upstream_verified claim. The claim of 2026-07-29 ("the newest year IEP publishes is 2022, so we hold the
+  # complete public release") became false on 2026-09-22, when IEP published the 2026 edition (years 2009-2024) at
+  # a new URL that the fixed URL could not show. Read 2026-12-23: 3,800,168 bytes, 163 countries, 36 indicators.
   live: true
   scripts:
   - updater/strategies/fetchers/ppi.py
   strategy: overwrite_if_changed
-  strategy_reason: Tiny annual full table; per-year-sheet IEP xlsx re-published each edition; overwrite atomically gated on the xlsx vintage.
+  strategy_reason: Tiny full table; IEP xlsx re-published each edition with a re-estimated history; overwrite atomically gated on the xlsx vintage.
   cadence: annual
   refresh_cost: fast
   out_dir: ppi
@@ -2545,13 +2566,13 @@ sources:
   license: CC-BY-NC-SA-4.0
   attribution: Institute for Economics & Peace (IEP), Positive Peace Index
   adapter:
-    vintage_signal: HEAD ETag/Last-Modified of the IEP PPI public-release xlsx (URLS[0]).
+    vintage_signal: HEAD ETag/Last-Modified of the newest PPI edition in IEP's own upload list (_iep.newest_release).
     since_param: n/a
-    out_paths_note: single file data/clean_full/ppi/ppi.parquet (series_key PPI:<indicator>:<country_name>, no ISO3 in source; ~75.3k obs, 33 indicators x 163 countries x 2009-2022).
-    rate_note: No key; UA header set; URL(s) tried in order, first parsing >0 rows wins.
+    out_paths_note: single file data/clean_full/ppi/ppi.parquet (series_key PPI:<indicator>:<country_name>; 2026 edition = 33 published indicators x 163 countries x 2009-2024 = 86,064 obs, the whole history re-estimated).
+    rate_note: No key; UA header set; one GET of the upload list, then one file. No fallback to an older edition (its values would replace the newer ones). A list that cannot be read = partial and nothing is fetched; if IEP's site blocks the list, do not work around it - look the edition up by hand on economicsandpeace.org.
     key_env: none
     confidence: high
-    open_question: 'IEP granted CC BY-NC-SA 4.0 non-commercial re-hosting (2026-07-06 confirmation, info@economicsandpeace.org). Each edition ships a new versioned URL; prepend it to URLS when it appears.'
+    open_question: 'IEP granted CC BY-NC-SA 4.0 non-commercial re-hosting (2026-07-06 confirmation, info@economicsandpeace.org). A new edition is found in the upload list; an edition with other names refuses until ppi.py maps them.'
   matrix:
     refresh_mechanism:
     - overwrite-single-file
@@ -2562,7 +2583,7 @@ sources:
   scripts:
   - updater/strategies/fetchers/etr.py
   strategy: overwrite_if_changed
-  strategy_reason: Tiny single-cross-section IEP xlsx re-published each edition; overwrite atomically gated on the xlsx vintage; reporting year read from the release URL.
+  strategy_reason: Small IEP xlsx re-published each edition with a re-estimated history; overwrite atomically gated on the xlsx vintage; the year is read from the file.
   cadence: annual
   refresh_cost: fast
   out_dir: etr
@@ -2570,13 +2591,13 @@ sources:
   license: CC-BY-NC-SA-4.0
   attribution: Institute for Economics & Peace (IEP), Ecological Threat Report
   adapter:
-    vintage_signal: HEAD ETag/Last-Modified of the IEP ETR public-release xlsx (URLS[0]).
+    vintage_signal: HEAD ETag/Last-Modified of the newest ETR edition in IEP's own upload list (_iep.newest_release).
     since_param: n/a
-    out_paths_note: single file data/clean_full/etr/etr.parquet (series_key ETR:<indicator>:<country_name>, no ISO3/year in source; 1,035 obs, 5 indicators x 207 countries, year from URL).
-    rate_note: No key; UA header set; URL(s) tried in order, first parsing >0 rows wins.
+    out_paths_note: single file data/clean_full/etr/etr.parquet (series_key ETR:<indicator>:<country_name>; 2025 edition = 5 indicators x 172 countries x 2019-2024 = 5,160 obs; 35 more countries keep their one value of the 2024 edition, marked "2024 edition, ended" for users by etrNote in api/worker/src/seriesHeader.ts; subnational rows are left out).
+    rate_note: No key; UA header set; one GET of the upload list, then one file. No fallback to an older edition (its values would replace the newer ones). A list that cannot be read = partial and nothing is fetched; if IEP's site blocks the list, do not work around it - look the edition up by hand on economicsandpeace.org.
     key_env: none
     confidence: high
-    open_question: 'IEP granted CC BY-NC-SA 4.0 non-commercial re-hosting (2026-07-06 confirmation, info@economicsandpeace.org). Each edition ships a new versioned URL; prepend it to URLS when it appears.'
+    open_question: 'IEP granted CC BY-NC-SA 4.0 non-commercial re-hosting (2026-07-06 confirmation, info@economicsandpeace.org). A new edition is found in the upload list; an edition with other names refuses until etr.py maps them.'
   matrix:
     refresh_mechanism:
     - overwrite-single-file
@@ -2633,6 +2654,7 @@ sources:
     storage_layout:
     - 'single parquet (data/clean_full/gppd/gppd.parquet, ~714 KB). Schema: series_key, obs_date, value.'
 - source_id: gus_dbw
+  desktop_pass: big
   # CLOUD-INFEASIBLE - measured 358,524,120 rows in a single file (area_16.parquet),
   # about 25.1 GB once decoded into Arrow. merge_and_write materialises the whole
   # existing parquet per call, so that is the peak for ONE merge against a 16 GB runner.
@@ -2665,7 +2687,8 @@ sources:
     refresh_mechanism:
     - checkpoint-resume
     force_refresh_procedure:
-    - 'Full clean refresh: clear checkpoint, cache, parts, finalized parquets, and the DONE flag, then run (it self-relaunches
+    - 'NOT when data\_waiting\gus_dbw is there: data\clean_full is then the served store and nothing in it is deleted.
+      Full clean refresh: clear checkpoint, cache, parts, finalized parquets, and the DONE flag, then run (it self-relaunches
       under a watchdog). del D:\research\econfindatalibrary\data\clean_full\gus_dbw\_checkpoint.json & rmdir /s /q D:\research\econfindatalibrary\data\clean_full\gus_dbw\_cache
       & rmdir /s /q D:\research\econfindatalibrary\data\clean_full\gus_dbw\parts & del D:\research\econfindatalibrary\data\clean_full\gus_dbw\area_*.parquet
       & del D:\research\econfindatalibrary\logs\gus_dbw.DONE & python.exe D:\research\econfindatalibrary\jobs\ingest_gus_dbw.py
@@ -2859,7 +2882,9 @@ sources:
     signal has to come from the TOC. CORRECTED 2026-07-30 - this entry proposed gating on n.records GROWTH, which is
     strictly weaker than what ILO already publishes. A revision that rewrites values without changing the row count is
     invisible to a count gate, and so is a correction that SHRINKS it. The TOC's own last.update stamp is populated for
-    1,956 of 1,956 indicators, so the fetcher gates on that instead.
+    1,956 of 1,956 indicators, so the fetcher gates on that instead. EXTENDED 2026-12-24 - ILO also changes tables without
+    moving last.update (LAC_XEES_CUR_NB_A, one stamp, 1,634 then 1,014 then 924 rows), so the fetcher gates on last.update
+    AND n.records, and any change of either one fetches the indicator again.
   fetcher_verified: 2026-07-30 - TOC re-downloaded live; last.update present on 1,956/1,956 indicators; vintage token stable
     across two calls; two-run test published 446 rows then reported 2/2 unchanged/no_change. Note the FRESH TOC listed 1,956
     indicators where the on-disk cached copy had 1,947 - reading the cache would have hidden 9 indicators.
@@ -2868,9 +2893,9 @@ sources:
   out_dir: ilostat
   review: true
   adapter:
-    vintage_signal: Re-download TOC data/raw/ilostat/toc_indicator_en.csv (rplumber.ilo.org); per id compare TOC n.records
-      against manifest 'rows'/'expected'; if TOC count exceeds recorded rows, re-pull that id's full parquet and overwrite
-      atomically.
+    vintage_signal: Re-download TOC data/raw/ilostat/toc_indicator_en.csv (rplumber.ilo.org); per id compare its last.update
+      and n.records with those noted at the last pull (_toc_vintages.json); if either one differs, re-pull that id's full
+      parquet and overwrite atomically.
     since_param: n/a
     out_paths_note: 'Multi-file: ~1947 per-indicator-frequency parquets at data/clean_full/ilostat/<id>.parquet, plus run
       state data/raw/ilostat/_manifest.csv and TOC data/raw/ilostat/toc_indicator_en.csv (single output dir).'
@@ -2878,8 +2903,8 @@ sources:
       backoff honoring 429; validates payload begins b'PAR1'.
     key_env: none
     confidence: high
-    open_question: TOC n.records can shrink/restate (not just grow) on revisions; decide whether to also re-pull ids whose
-      count CHANGED (not only increased) to catch upstream restatements.
+    open_question: A value that ILO changes at an equal n.records and an equal last.update stays invisible. How often that
+      happens is not measured.
   matrix:
     refresh_mechanism:
     - skip-if-series-exists
@@ -2913,9 +2938,13 @@ sources:
   # unctad_ictgoods (`git show 8443d9ba8:.github/workflows/updater-heavy.yml` has the list); run
   # tools/gen_freshness_classes.py; delete tests/test_imf_pause.py and the IMF lines of the freshness tests; then
   # deploy the worker and the site. If the answer sets a rate or volume limit, build that first.
+  # imf_gfssoo_direct starts again only after its key-form fold (tools/fold_imf_key_form.py refuses after a new pull).
   # A start by hand is refused (updater/run.py); --allow-paused <source_id> is the owner's decision.
+  # With the desktop passes in the tree the counts of the passes in two test files go back to 245 small, 18 big, 13 in turn 2
+  # (tests/test_selfhost_t0_ready.py, tests/test_desktop_passes_after_t0.py). imf_gfssoo_direct comes back only after its
+  # key-form fold.
   # Before the pause: live: true.
-  paused: updates are on hold until the IMF confirms its terms for automatic downloads
+  paused: updates are on hold by our decision
   scripts:
   - jobs/ingest_imf_commodity.py
   strategy: overwrite_if_changed
@@ -2962,7 +2991,7 @@ sources:
 - source_id: imf_weo
   live: false
   # IMF PAUSE 2026-12-24, see imf_commodity. Before the pause: live: true.
-  paused: updates are on hold until the IMF confirms its terms for automatic downloads
+  paused: updates are on hold by our decision
   scripts:
   - jobs/ingest_imf_weo.py
   strategy: overwrite_if_changed
@@ -3007,6 +3036,7 @@ sources:
     - single parquet — data/clean_full/imf_weo/imf_weo.parquet (verified, 588,836 rows; schema series_key, obs_date, value).
       Series key is '{indicator}:{country}', annual obs dated Dec 31.
 - source_id: insee_bdm
+  desktop_pass: big
   live: true
   scripts:
   - jobs/ingest_insee_bdm.py
@@ -3228,6 +3258,7 @@ sources:
       a _ipea_log.txt. series_key = 'SERCODIGO' or 'SERCODIGO:TERCODIGO' for regional series. The whole file is rewritten
       on each checkpoint and at the end.
 - source_id: istat
+  desktop_pass: big
   # CLOUD-INFEASIBLE - measured 52,957,388 rows in a single file (183_277.parquet),
   # about 3.7 GB once decoded into Arrow. merge_and_write materialises the whole
   # existing parquet per call, so that is the peak for ONE merge against a 16 GB runner.
@@ -3290,7 +3321,8 @@ sources:
     force_refresh_procedure:
     - 'From D:\research\econfindatalibrary (script does sys.path.insert(0, ROOT)). ONE flow (overwrites, ignores checkpoints):
       `python.exe jobs\ingest_istat_sliced.py --only <FLOW_ID>` (optionally `--max-size-mb 500`). TRUE full fresh rebuild
-      of every incomplete flow: clear per-flow parquets AND the checkpoints — delete data\clean_full\istat\*.parquet plus
+      of every incomplete flow (NOT when data\_waiting\istat is there: data\clean_full is then the served store and nothing in it
+      is deleted): clear per-flow parquets AND the checkpoints — delete data\clean_full\istat\*.parquet plus
       `Remove-Item data\clean_full\istat\_sliced_done.json, data\clean_full\istat\_sliced_unrecoverable.json -Force`, then
       `python.exe jobs\ingest_istat_sliced.py`. NOTE this also wipes files written by the retired SDMX ingester (its parsers now live in jobs/_sdmx_common.py) (shared dir) — normally
       rerun that first, then this completion pass. (Currently no _sliced_done.json exists on disk, so a full run would attempt
@@ -3672,6 +3704,12 @@ sources:
   # SOFR averages and index series this fetcher also reads. Rule and evidence: updater/calendars.py; pinned
   # by tests/test_health_business_calendar.py.
   business_calendar: us_federal_reserve
+  # The values of a business day come out on the next one: SOFR and TGCR about 08:00 New York time, OBFR about 09:00.
+  # MEASURED on the public pages of the St. Louis Fed, 2026-12-24 03:41Z: updated 12-23 at 13:01-13:02Z, OBFR 14:02Z.
+  # updater/release_calendar.py makes the unit due from 09:15; tools/econ_dispatch.py EXTRAS starts one run at 14:30Z.
+  release_calendar:
+    daily_at: "09:00"
+    timezone: America/New_York
   refresh_cost: fast
   out_dir: nyfed
   review: true
@@ -3742,6 +3780,7 @@ sources:
     key_env: none
     confidence: high
 - source_id: oecd
+  desktop_pass: big
   # CLOUD-INFEASIBLE - measured 1,792,000,000 rows in a single file (OECD.STI.PIE__DSD_TIVA_FDVA@DF_FDVA.parquet),
   # about 125.4 GB once decoded into Arrow. merge_and_write materialises the whole
   # existing parquet per call, so that is the peak for ONE merge against a 16 GB runner.
@@ -4268,8 +4307,8 @@ sources:
   scripts:
   - jobs/ingest_riksbank.py
   strategy: extend_by_date
-  strategy_reason: SWEA v1 API accepts a server-side date range so we can fetch only obs after the stored last_obs_date and
-    merge; current skip-if-series-exists logic freezes daily series, so a true since-delta is the right fix.
+  strategy_reason: SWEA v1 API accepts a server-side date range, so a pass asks the newest days of each series. Since 2026-12-24
+    each series is also asked in whole once in 180 days, 20 series in one pass, for the corrections and holes of older days.
   cadence: daily
   refresh_cost: fast
   out_dir: riksbank
@@ -4413,6 +4452,7 @@ sources:
   cadence: quarterly
   refresh_cost: large
   out_dir: edgar_13f
+  second_dirs: [edgar_insider]   # the same program writes it; the mirror, the footer runs and the level proof read this
   review: true
   adapter:
     note_relational: 'NOTE: this source covers the two clean_full RELATIONAL EDGAR products (edgar_13f + edgar_insider). The
@@ -4939,36 +4979,29 @@ sources:
   out_dir: stats_nz
   review: true
   adapter:
-    vintage_signal: HEAD-probe the per-dataset CSV download URLs (currently hardcoded period strings like 'March-2025-quarter')
-      and gate on HTTP 200 + Last-Modified/Content-Length; needs a calendar roll-forward so new period strings are probed
-      newest-first instead of the frozen DATASETS_DYNAMIC list.
+    vintage_signal: the addresses of the newest files on the publisher's download page (csv or zip), each with its
+      ETag/Last-Modified (since 2026-12-24; before that the fetcher made the addresses itself).
     since_param: n/a
-    out_paths_note: single file data/clean_full/stats_nz/stats_nz.parquet (~330KB, ~12 curated datasets); partial coverage
-      written silently if some dataset URLs fail to resolve.
+    out_paths_note: data/clean_full/stats_nz/gdp_quarterly.parquet and retail.parquet (1,320 series). A dataset without a file
+      on the page makes the pass partial and is named.
     rate_note: no API key, CC BY 4.0; 10s HEAD-probe timeout per candidate URL; no documented rate limit.
     key_env: none
     confidence: medium
-    open_question: Period strings are hardcoded with no roll-forward — confirm the current stats.govt.nz URL path scheme for
-      the latest quarter so new vintages are actually discovered (otherwise the pipeline 'succeeds' on year-old data).
+    open_question: none
   matrix:
     refresh_mechanism:
     - overwrite-single-file
     force_refresh_procedure:
-    - '`Remove-Item D:\research\econfindatalibrary\data\clean_full\stats_nz\stats_nz.parquet -Force` then `python.exe D:\research\econfindatalibrary\jobs\ingest_statsnz.py`.
-      NOTE: to actually get NEWER data you must first edit DATASETS_DYNAMIC to add current period strings; deletion alone
-      re-pulls the same hardcoded vintages. No CLI flags.'
+    - 'The updater with --source stats_nz --force. Not jobs/ingest_statsnz.py: that is the first load, with its own fixed periods, and it writes the old single file.'
     incremental_path:
-    - 'Two changes: (1) replace the hardcoded `periods` lists with generated period labels computed from today''s date (probe
-      newest-first) so new releases auto-discover; (2) for true delta, read the max obs_date in the existing parquet and append
-      only newer rows instead of write-once-if-absent. Stats NZ bulk CSVs are whole-series-per-file (no server-side since
-      param), so delta must be client-side after download.'
+    - Done 2026-12-24. The fetcher reads the newest addresses from the publisher's download page and merges the whole file
+      (Stats NZ files hold the whole history, with revisions; there is no date parameter).
     keys_or_blockers:
-    - 'No API key. CC BY 4.0. Direct CSV download from stats.govt.nz; build_datasets() HEAD-probes candidate URLs (10s timeout
-      each). Risk: stats.govt.nz URL path scheme changes between releases — if URLs move, datasets silently drop (logs ''No
-      working URL found'').'
+    - No API key. CC BY 4.0. Files (csv or zip) from the download page of stats.govt.nz. A dataset whose file is gone or old
+      makes the pass partial and is named.
     storage_layout:
-    - single parquet (stats_nz.parquet, ~330KB), columns series_key(prefix:series_ref), obs_date(date32), value(float64).
-      ~12 curated datasets (GDP, CPI, labour, BoP, PPI, retail, trade, building consents, migration, population).
+    - one parquet for each dataset (gdp_quarterly, retail), columns series_key(prefix:series_ref), obs_date(date32), value(float64).
+      Two datasets, GDP and retail trade. The first single file (stats_nz.parquet, December 2024) can still be in the folder; readers leave it out.
 - source_id: swiid
   live: true
   scripts:
@@ -5021,12 +5054,12 @@ sources:
   review: true
   adapter:
     vintage_signal: Fetch the mirror CSV ourworldindata.org/grapher/ti-corruption-perception-index.csv (ETag/Last-Modified or max-year
-      compare vs stored parquet); rewrite only if a newer year appears. Generate the TI CDN xlsx fallback URL (CPI20XX) from
-      current year instead of the hardcoded TI_URLS list.
+      compare vs stored parquet), and since 2026-12-24 the change time of the publisher's own table at the Humanitarian Data
+      Exchange (data.humdata.org, global-corruption-perceptions-index, CC BY); the mirror still ended in 2024 ten months after CPI 2025.
     since_param: n/a
     out_paths_note: single file data/clean_full/transparency_ti/transparency_ti.parquet (~4KB, ~180 countries x ~13 years);
       ISO3 falls back to sanitized entity name for aggregates.
-    rate_note: no API key, CC BY; the mirror CSV reliably public; TI CDN xlsx frequently 403 (fallback only, needs openpyxl).
+    rate_note: no API key, CC BY; the mirror CSV reliably public; the table at data.humdata.org too. The web host of TI is not asked.
     key_env: none
     confidence: high
     open_question: none
@@ -5060,7 +5093,11 @@ sources:
   strategy: extend_by_date
   strategy_reason: FiscalData API supports server-side date filtering (filter=record_date:gt:); matrix flags adding the since
     filter + append as a straightforward high-value fix to replace the full per-endpoint re-pull.
-  cadence: weekly
+  # daily since 2026-12-24: "Debt to the Penny" has a new value each business day, and with a weekly pass the public value was
+  # 3 business days old (2026-12-17 against 2026-12-22, read on 2026-12-23). One pass took 480 to 674 s (5 passes,
+  # 2026-08-23 to 2026-09-07). data_cadence stays weekly: most of the endpoints are weekly or monthly.
+  cadence: daily
+  data_cadence: weekly
   refresh_cost: medium
   out_dir: treasury
   review: true
@@ -5468,8 +5505,8 @@ sources:
   desktop_lane: skip
   desktop_lane_exit: >-
     Owner: the project owner. Remove when a turn can finish inside its route - a streamed assembly of the
-    spilled release, a window or Deadline on its update, or T0 removing the pass clamp (the orchestrator
-    warns on every skip after T0).
+    spilled release, or a window or Deadline on its update. T0 alone is not enough: it removes the pass clamp, not
+    the memory that a complete walk needs. The latest day is in configs/desktop_passes.json (exceptions).
   review: true
   adapter:
     vintage_signal: GET /api/reportMetadata/US.TradeFoodProcByCat -> version|lastUpdated
@@ -5503,8 +5540,8 @@ sources:
   desktop_lane: skip
   desktop_lane_exit: >-
     Owner: the project owner. Remove when a turn can finish inside its route - a streamed assembly of the
-    spilled release, a window or Deadline on its update, or T0 removing the pass clamp (the orchestrator
-    warns on every skip after T0).
+    spilled release, or a window or Deadline on its update. T0 alone is not enough: it removes the pass clamp, not
+    the memory that a complete walk needs. The latest day is in configs/desktop_passes.json (exceptions).
   review: true
   adapter:
     vintage_signal: GET /api/reportMetadata/US.TradeFoodCatByProc -> version|lastUpdated
@@ -7260,6 +7297,7 @@ sources:
     key_env: UNCTAD_CLIENT_ID + UNCTAD_API_KEY
     confidence: high
 - source_id: unctad_gstptradematrix
+  desktop_pass: big
   # GIANT #3 (2026-08-08, #70): 76,643,660 obs / 4,378,337 series; depth-2 DOT-prefix
   # table grain (18,714 catalog ids).
   # 2026-08-23 cloud-infeasible by PRECEDENT, not extrapolation. Largest single file
@@ -7289,6 +7327,7 @@ sources:
     key_env: UNCTAD_CLIENT_ID + UNCTAD_API_KEY
     confidence: high
 - source_id: unctad_creativegoodsvalue
+  desktop_pass: big
   # GIANT #4 (2026-08-08, #70): 75,560,775 obs / 5,487,666 series; depth-2 DOT-prefix
   # table grain (4,053 catalog ids).
   # 2026-08-23 cloud-infeasible by PRECEDENT, not extrapolation. Largest single file
@@ -7337,6 +7376,7 @@ sources:
     key_env: UNCTAD_CLIENT_ID + UNCTAD_API_KEY
     confidence: high
 - source_id: unctad_tradeservcatbypartner
+  desktop_pass: big
   # GIANT #9 (2026-08-10, #127): 14,337,747 obs / 1,304,958 series; depth-2 DOT-prefix
   # table grain (9,243 catalog ids). Measured over the FULL store: depth-1 = 208 prefixes
   # with a 581,450-row max (unusable), depth-3 = 18,419 at p50 42 — double the ids for
@@ -7393,9 +7433,12 @@ sources:
   run_location: local
   out_dir: unctad_biotrademerch
   # desktop_lane: skip (2026-11-30; was `last` from 2026-11-10, review AR-467): the SCHEDULED desktop pass does
-  # not attempt this unit and says so. A MITIGATION, not the fix (R683 rule 3). Its fetcher is make(ds, source) -
-  # the windowless whole-release update, no Deadline - and NO turn has ever finished: the updater has never
-  # recorded a success for it. Turns, from the desktop run logs: 2026-08-30 transient_fail after 516 s (R2
+  # not attempt this unit and says so. A MITIGATION, not the fix (R683 rule 3). Its fetcher was then
+  # make(ds, source), the windowless whole-release update with no Deadline, and NO turn had ever finished: the
+  # updater had never recorded a success for it. The code of 2026-12-24 (make(..., disk=True)) stops at its window
+  # and assembles on disk; it has not run on this store. A GOOD first merge (desktop_lane_exit) means: status ok,
+  # the rows read are the stored and the new rows, and values are compared with the publisher (R814).
+  # Turns, from the desktop run logs: 2026-08-30 transient_fail after 516 s (R2
   # ResponseStreamingError, 17.32 of 18.83 GB read); killed 2026-09-10 (6,082 s), 2026-10-08 (11,223 s),
   # 2026-11-09 (12,837 s) and 2026-11-29 (31,665 s = 527.8 min, killed_external at the pass's hard stop, after
   # its 682-min budget). Ordered `last` it still reached a long pass and ran to the hard stop. The 11-09 pass
@@ -7408,13 +7451,14 @@ sources:
   # (no --scheduled), and release_watch (PHASE1_UNITS) keeps probing the token.
   desktop_lane: skip
   desktop_lane_exit: >-
-    Owner: the project owner. Remove when BOTH hold: (1) the release token moved from 10003|2026-07-15T11:40:26
-    (the release watch prints PUBLISHER MOVED; a re-issue may keep version 10003), and (2) a route can finish a
-    turn - a supervised manual campaign with clear time for the whole walk and its assembly (-SkipCiCheck or T0
-    removes the pass clamp), or a windowed and streaming fetcher (a Deadline or window_stop plus a streamed
-    assembly; window_stop needs this flag removed in the same change).
+    No run of it has finished. Needed, in this order: (1) the release of the stored data is recorded with the
+    store; (2) one supervised run without a new release ends as no_change; (3) at the next new release, one good
+    supervised merge in parts, and its time is written down. Then a reviewed commit removes the skip. Step 2
+    alone does not remove it. The release of the stored data is 10003|2026-07-15T11:40:26; at a new one the
+    release watch prints PUBLISHER MOVED (a re-issue may keep version 10003).
   review: true
 - source_id: unctad_criticalmineralstradebypart
+  desktop_pass: big
   # GIANT #8 (2026-08-09, #70): 109,956,508 obs / 8,589,597 series; depth-2 DOT-prefix
   # table grain (16,103 catalog ids). Measured over the full store: depth-1 = 64 prefixes
   # at p50 1,463,126 rows (unusable), depth-3 = 29,459 at p50 2,187 — nearly double the
@@ -7468,6 +7512,7 @@ sources:
     key_env: UNCTAD_CLIENT_ID + UNCTAD_API_KEY
     confidence: high
 - source_id: unctad_nonplasticsubststradebypartner
+  desktop_pass: big
   # GIANT #7 (2026-08-08, #70): 100,233,168 obs / 9,298,529 series — the family's
   # largest; depth-2 DOT-prefix table grain (22,079 catalog ids).
   # 2026-08-23 cloud-infeasible by PRECEDENT, not extrapolation. Largest single file
@@ -7497,6 +7542,7 @@ sources:
     key_env: UNCTAD_CLIENT_ID + UNCTAD_API_KEY
     confidence: high
 - source_id: unhcr
+  desktop_pass: big
   live: true
   scripts:
   - jobs/ingest_unhcr.py
@@ -7580,8 +7626,8 @@ sources:
   desktop_lane: skip
   desktop_lane_exit: >-
     Owner: Ahmed. Remove in a follow-up PR after all of: (1) one supervised run_local_heavy.ps1 -Only usda
-    with at least 150 min clear (it is clamped to the next CI writer like the pass, so start it that far ahead
-    of one, or with -SkipCiCheck when CI is known idle); (2) its log shows five REBUILD/swapped lines, "vintage
+    with at least 150 min clear (before T0 the next CI writer ends it, so start it that far ahead of one; after T0
+    its run budget ends it); (2) its log shows five REBUILD/swapped lines, "vintage
     stamped", and manifest rows == parsed rows; (3) tools/usda_r2_stale_parts.py report, then --apply on the
     owner's yes, ending in key-set and ETag equality; (4) the ~69k usda CSV re-derive started.
   review: true
@@ -7850,14 +7896,16 @@ sources:
   scripts:
   - jobs/ingest_worldbank_wdi.py
   strategy: extend_by_date
-  strategy_reason: 'The bulk WDI_CSV.zip has no date param, but the v2 JSON API per-indicator endpoint
-    (/v2/country/all/indicator/{code}?date=YYYY:YYYY) DOES take a native server-side date filter. So the
-    fetcher reads max(obs_date) from the existing parquet and pulls only a small trailing window
+  strategy_reason: 'Since 2026-12-24 the whole database is merged from the one file WDI_CSV.zip when its Last-Modified
+    moved: a request for the newest years never brought a correction of an older year. If the file does not come, the pass
+    is partial and asks the newest years: the v2 JSON API per-indicator endpoint
+    (/v2/country/all/indicator/{code}?date=YYYY:YYYY) takes a native server-side date filter. So the
+    fetcher then reads max(obs_date) from the existing parquet and pulls only a small trailing window
     (stored_max_year-2 .. this_year+1) across the source=2 indicator list, merging new/revised annual cells
-    into the single parquet (dedup series_key+obs_date, never-shrink) instead of re-downloading ~8.9M rows.
+    into the single parquet (dedup series_key+obs_date, never-shrink).
     Income-group/region aggregates come back with a blank countryiso3code, so the 2-char country.id is mapped
     to the 3-char on-disk code via the /v2/country reference list, keeping series_key WDI:{ind}:{ctry} identical.'
-  cadence: quarterly
+  cadence: monthly
   # data_cadence MEASURED 2026-08-02: 3 distinct obs_date(s) in the trailing
   # 3 years => the publisher releases annual. Sets the LATENESS clock only; the
   # check cadence above is unchanged. See health.py and task #58.
@@ -7866,9 +7914,8 @@ sources:
   out_dir: worldbank_wdi
   review: true
   adapter:
-    vintage_signal: 'No cheap probe needed for date-tail: the v2 date filter makes the trailing pull cheap, so
-      extend_by_date always attempts the small recent window and the fetcher returns no_change when 0 new rows
-      land. (The WDI database vintage is exposed as meta.lastupdated, e.g. 2026-04-08, if a gate is ever wanted.)'
+    vintage_signal: 'Last-Modified of WDI_CSV.zip, read by the fetcher itself: the same date as in the record _whole_asked.json
+      means no_change after one light request.'
     since_param: 'date=YYYY:YYYY on /v2/country/all/indicator/{code} (server-side year-range filter); start =
       stored max obs year - 2 (back-revision lookback), end = current year + 1.'
     out_paths_note: Single zstd parquet data/clean_full/worldbank_wdi/worldbank_wdi.parquet (~60 MB, ~8.9M obs, series_key
@@ -7964,7 +8011,7 @@ sources:
 - source_id: imf_fdi_direct
   live: false
   # IMF PAUSE 2026-12-24, see imf_commodity. Before the pause: live: true.
-  paused: updates are on hold until the IMF confirms its terms for automatic downloads
+  paused: updates are on hold by our decision
   scripts:
   - jobs/ingest_imf_direct.py
   strategy: bulk_snapshot_if_changed
@@ -7995,7 +8042,7 @@ sources:
 - source_id: imf_fas_direct
   live: false
   # IMF PAUSE 2026-12-24, see imf_commodity. Before the pause: live: true.
-  paused: updates are on hold until the IMF confirms its terms for automatic downloads
+  paused: updates are on hold by our decision
   scripts:
   - jobs/ingest_imf_direct.py
   strategy: bulk_snapshot_if_changed
@@ -8016,7 +8063,7 @@ sources:
 - source_id: imf_world_direct
   live: false
   # IMF PAUSE 2026-12-24, see imf_commodity. Before the pause: live: true.
-  paused: updates are on hold until the IMF confirms its terms for automatic downloads
+  paused: updates are on hold by our decision
   scripts:
   - jobs/ingest_imf_direct.py
   strategy: bulk_snapshot_if_changed
@@ -8037,7 +8084,7 @@ sources:
 - source_id: imf_afrreo_direct
   live: false
   # IMF PAUSE 2026-12-24, see imf_commodity. Before the pause: live: true.
-  paused: updates are on hold until the IMF confirms its terms for automatic downloads
+  paused: updates are on hold by our decision
   scripts:
   - jobs/ingest_imf_direct.py
   strategy: bulk_snapshot_if_changed
@@ -8058,7 +8105,7 @@ sources:
 - source_id: imf_apdreo_direct
   live: false
   # IMF PAUSE 2026-12-24, see imf_commodity. Before the pause: live: true.
-  paused: updates are on hold until the IMF confirms its terms for automatic downloads
+  paused: updates are on hold by our decision
   scripts:
   - jobs/ingest_imf_direct.py
   strategy: bulk_snapshot_if_changed
@@ -8083,7 +8130,7 @@ sources:
   # publisher's current scope wins. New parallel id; the legacy retires via the Class A pipeline.
   live: false
   # IMF PAUSE 2026-12-24, see imf_commodity. Before the pause: live: true.
-  paused: updates are on hold until the IMF confirms its terms for automatic downloads
+  paused: updates are on hold by our decision
   scripts:
   - jobs/ingest_imf_direct.py
   strategy: bulk_snapshot_if_changed
@@ -8110,7 +8157,7 @@ sources:
   # this is a NEW parallel id and legacy imf_fm stays served-frozen until Class A retires it.
   live: false
   # IMF PAUSE 2026-12-24, see imf_commodity. Before the pause: live: true.
-  paused: updates are on hold until the IMF confirms its terms for automatic downloads
+  paused: updates are on hold by our decision
   scripts:
   - jobs/ingest_imf_direct.py
   strategy: bulk_snapshot_if_changed
@@ -8133,7 +8180,7 @@ sources:
 - source_id: imf_cofer_direct
   live: false
   # IMF PAUSE 2026-12-24, see imf_commodity. Before the pause: live: true.
-  paused: updates are on hold until the IMF confirms its terms for automatic downloads
+  paused: updates are on hold by our decision
   scripts:
   - jobs/ingest_imf_direct.py
   strategy: bulk_snapshot_if_changed
@@ -8164,7 +8211,7 @@ sources:
   # (MCDREO 57%, FM 9%), which is why those two are excluded from this batch.
   live: false
   # IMF PAUSE 2026-12-24, see imf_commodity. Before the pause: live: true.
-  paused: updates are on hold until the IMF confirms its terms for automatic downloads
+  paused: updates are on hold by our decision
   scripts:
   - jobs/ingest_imf_direct.py
   strategy: bulk_snapshot_if_changed
@@ -8183,6 +8230,7 @@ sources:
       calling the module's own current_vintage(): BOP -> BOP:21.0.0.
     name: Balance of Payments (BOP)
 - source_id: imf_imts_direct
+  desktop_pass: big
   # ADDED 2026-08-05 (cycle 2 of the econ-updater loop). `imf_dot` holds 101,000 relay-era
   # series — catalogued, SERVED, frozen: no fetcher, and until now no registry entry either.
   # IMF RENAMED the dataset: the /dataflow catalogue has no id containing DOT; it carries
@@ -8212,7 +8260,7 @@ sources:
   live: false
   # IMF PAUSE 2026-12-24, see imf_commodity. Before the pause: the desktop pass (run_location: local, KEPT: it also
   # says that this machine holds the store; `paused` alone takes the source off tools/_list_local_sources.py).
-  paused: updates are on hold until the IMF confirms its terms for automatic downloads
+  paused: updates are on hold by our decision
   scripts:
   - jobs/ingest_imf_direct.py
   strategy: bulk_snapshot_if_changed
@@ -8231,6 +8279,7 @@ sources:
       calling the module's own current_vintage(): IMTS -> IMTS:1.0.0.
     name: International Trade in Goods by partner country (IMTS, formerly DOTS)
 - source_id: imf_dip_direct
+  desktop_pass: small
   # upstream_verified — PROBED 2026-08-27. Two measured facts: (1) the last run
   # (2026-08-11) earned no_change — the fetcher requested observations newer than
   # 2024-12-31 from the current DIP release and the API returned none (an earned
@@ -8249,7 +8298,7 @@ sources:
   # arithmetic — the PIP precedent end to end.
   live: false
   # IMF PAUSE 2026-12-24, see imf_commodity. Before the pause: the updater-heavy matrix.
-  paused: updates are on hold until the IMF confirms its terms for automatic downloads
+  paused: updates are on hold by our decision
   scripts:
   - jobs/ingest_imf_direct.py
   strategy: bulk_snapshot_if_changed
@@ -8268,6 +8317,7 @@ sources:
       calling the module's own current_vintage(): DIP -> DIP:12.0.1.
     name: Direct Investment Positions by Counterpart Economy (DIP, formerly CDIS)
 - source_id: imf_mfsdc_direct
+  desktop_pass: small
   # ADDED 2026-08-05 (cycle 5 of the econ-updater loop). `imf_mfs` holds 88,271 relay-era
   # series — catalogued, SERVED, frozen. IMF SPLIT the dataset: no MFS flow exists; the
   # successors are the MFS_* family (all IMF.STA), this entry covering MFS_DC
@@ -8276,7 +8326,7 @@ sources:
   # the DIP/PIP precedent end to end. One id per flow.
   live: false
   # IMF PAUSE 2026-12-24, see imf_commodity. Before the pause: the updater-heavy matrix.
-  paused: updates are on hold until the IMF confirms its terms for automatic downloads
+  paused: updates are on hold by our decision
   scripts:
   - jobs/ingest_imf_direct.py
   strategy: bulk_snapshot_if_changed
@@ -8295,6 +8345,7 @@ sources:
       calling the module's own current_vintage(): MFS_DC -> MFS_DC:8.0.0.
     name: Monetary and Financial Statistics — Depository Corporations (MFS_DC)
 - source_id: imf_mfsir_direct
+  desktop_pass: small
   # ADDED 2026-08-05 (cycle 5 of the econ-updater loop). `imf_mfs` holds 88,271 relay-era
   # series — catalogued, SERVED, frozen. IMF SPLIT the dataset: no MFS flow exists; the
   # successors are the MFS_* family (all IMF.STA), this entry covering MFS_IR
@@ -8303,7 +8354,7 @@ sources:
   # the DIP/PIP precedent end to end. One id per flow.
   live: false
   # IMF PAUSE 2026-12-24, see imf_commodity. Before the pause: the updater-heavy matrix.
-  paused: updates are on hold until the IMF confirms its terms for automatic downloads
+  paused: updates are on hold by our decision
   scripts:
   - jobs/ingest_imf_direct.py
   strategy: bulk_snapshot_if_changed
@@ -8322,6 +8373,7 @@ sources:
       calling the module's own current_vintage(): MFS_IR -> MFS_IR:9.0.0.
     name: Monetary and Financial Statistics — Interest Rates (MFS_IR)
 - source_id: imf_mfsma_direct
+  desktop_pass: small
   # ADDED 2026-08-05 (cycle 5 of the econ-updater loop). `imf_mfs` holds 88,271 relay-era
   # series — catalogued, SERVED, frozen. IMF SPLIT the dataset: no MFS flow exists; the
   # successors are the MFS_* family (all IMF.STA), this entry covering MFS_MA
@@ -8330,7 +8382,7 @@ sources:
   # the DIP/PIP precedent end to end. One id per flow.
   live: false
   # IMF PAUSE 2026-12-24, see imf_commodity. Before the pause: the updater-heavy matrix.
-  paused: updates are on hold until the IMF confirms its terms for automatic downloads
+  paused: updates are on hold by our decision
   scripts:
   - jobs/ingest_imf_direct.py
   strategy: bulk_snapshot_if_changed
@@ -8349,6 +8401,7 @@ sources:
       calling the module's own current_vintage(): MFS_MA -> MFS_MA:10.0.1.
     name: Monetary and Financial Statistics — Monetary Aggregates (MFS_MA)
 - source_id: imf_mfsofc_direct
+  desktop_pass: big
   # ADDED 2026-08-05 (cycle 5 of the econ-updater loop). `imf_mfs` holds 88,271 relay-era
   # series — catalogued, SERVED, frozen. IMF SPLIT the dataset: no MFS flow exists; the
   # successors are the MFS_* family (all IMF.STA), this entry covering MFS_OFC
@@ -8357,7 +8410,7 @@ sources:
   # the DIP/PIP precedent end to end. One id per flow.
   live: false
   # IMF PAUSE 2026-12-24, see imf_commodity. Before the pause: the updater-heavy matrix.
-  paused: updates are on hold until the IMF confirms its terms for automatic downloads
+  paused: updates are on hold by our decision
   scripts:
   - jobs/ingest_imf_direct.py
   strategy: bulk_snapshot_if_changed
@@ -8376,6 +8429,7 @@ sources:
       calling the module's own current_vintage(): MFS_OFC -> MFS_OFC:7.0.0.
     name: Monetary and Financial Statistics — Other Financial Corporations (MFS_OFC)
 - source_id: imf_mfsfmp_direct
+  desktop_pass: small
   # ADDED 2026-08-05 (cycle 5 of the econ-updater loop). `imf_mfs` holds 88,271 relay-era
   # series — catalogued, SERVED, frozen. IMF SPLIT the dataset: no MFS flow exists; the
   # successors are the MFS_* family (all IMF.STA), this entry covering MFS_FMP
@@ -8384,7 +8438,7 @@ sources:
   # the DIP/PIP precedent end to end. One id per flow.
   live: false
   # IMF PAUSE 2026-12-24, see imf_commodity. Before the pause: the updater-heavy matrix.
-  paused: updates are on hold until the IMF confirms its terms for automatic downloads
+  paused: updates are on hold by our decision
   scripts:
   - jobs/ingest_imf_direct.py
   strategy: bulk_snapshot_if_changed
@@ -8403,6 +8457,7 @@ sources:
       calling the module's own current_vintage(): MFS_FMP -> MFS_FMP:3.0.0.
     name: Monetary and Financial Statistics — Financial Markets and Positions (MFS_FMP)
 - source_id: imf_bopagg_direct
+  desktop_pass: small
   # upstream_verified — PROBED 2026-08-27. Two measured facts: (1) the last run
   # (2026-08-12) earned no_change — the fetcher requested observations newer than
   # 2024-12-31 from the current BOP_AGG release and the API returned none (an earned
@@ -8421,7 +8476,7 @@ sources:
   # sized at the proof run, grain by the #45 arithmetic.
   live: false
   # IMF PAUSE 2026-12-24, see imf_commodity. Before the pause: the updater-heavy matrix.
-  paused: updates are on hold until the IMF confirms its terms for automatic downloads
+  paused: updates are on hold by our decision
   scripts:
   - jobs/ingest_imf_direct.py
   strategy: bulk_snapshot_if_changed
@@ -8440,6 +8495,7 @@ sources:
       calling the module's own current_vintage(): BOP_AGG -> BOP_AGG:9.0.1.
     name: BOP and IIP Statistics aggregates (BOP_AGG, formerly BOPAGG)
 - source_id: imf_psbs_direct
+  desktop_pass: small
   # upstream_verified — PROBED 2026-08-27. Two measured facts: (1) the last run
   # (2026-08-12) earned no_change — the fetcher requested observations newer than
   # 2021-12-31 from the current PSBS release and the API returned none (an earned
@@ -8458,7 +8514,7 @@ sources:
   # run, grain by the #45 arithmetic.
   live: false
   # IMF PAUSE 2026-12-24, see imf_commodity. Before the pause: the updater-heavy matrix.
-  paused: updates are on hold until the IMF confirms its terms for automatic downloads
+  paused: updates are on hold by our decision
   scripts:
   - jobs/ingest_imf_direct.py
   strategy: bulk_snapshot_if_changed
@@ -8477,6 +8533,7 @@ sources:
       calling the module's own current_vintage(): PSBS -> PSBS:2.0.0.
     name: Public Sector Balance Sheet (PSBS, formerly PSBSFAD)
 - source_id: imf_ctot_direct
+  desktop_pass: small
   # ADDED 2026-08-05 (cycle 9 of the econ-updater loop). `imf_pctot` holds 4,320
   # relay-era series — catalogued, SERVED, frozen. IMF RENAMED the dataset (R74):
   # CTOT at agency IMF.RES (Research — not IMF.STA) is the successor, identical
@@ -8485,7 +8542,7 @@ sources:
   # the proof run, grain by the #45 arithmetic.
   live: false
   # IMF PAUSE 2026-12-24, see imf_commodity. Before the pause: the updater-heavy matrix.
-  paused: updates are on hold until the IMF confirms its terms for automatic downloads
+  paused: updates are on hold by our decision
   scripts:
   - jobs/ingest_imf_direct.py
   strategy: bulk_snapshot_if_changed
@@ -8504,6 +8561,7 @@ sources:
       calling the module's own current_vintage(): CTOT -> CTOT:5.0.1.
     name: Commodity Terms of Trade (CTOT, formerly PCTOT)
 - source_id: imf_sdg_direct
+  desktop_pass: small
   # ADDED 2026-08-05 (cycle 10 of the econ-updater loop). `imf_unsdg_imf_inputs` holds
   # 2,515 relay-era series — catalogued, SERVED, frozen. IMF RENAMED the dataset: SDG
   # (IMF.STA, 'IMF Reported SDG Data') is the successor, probe-confirmed by name.
@@ -8511,7 +8569,7 @@ sources:
   # matrix, sized at the proof run, grain by the #45 arithmetic.
   live: false
   # IMF PAUSE 2026-12-24, see imf_commodity. Before the pause: the updater-heavy matrix.
-  paused: updates are on hold until the IMF confirms its terms for automatic downloads
+  paused: updates are on hold by our decision
   scripts:
   - jobs/ingest_imf_direct.py
   strategy: bulk_snapshot_if_changed
@@ -8530,6 +8588,7 @@ sources:
       calling the module's own current_vintage(): SDG -> SDG:2.0.1.
     name: IMF Reported SDG Data (SDG, formerly the UNSDG IMF-inputs dataset)
 - source_id: imf_namain_direct
+  desktop_pass: small
   # ADDED 2026-08-05 (cycle 11 of the econ-updater loop). `imf_namain_idc_n` holds 1,926
   # relay-era series — catalogued, SERVED, frozen. IMF RENAMED the dataset: NA_MAIN
   # (IMF.STA, 'National Accounts Main Aggregates (SDMX)') is the successor, probe-
@@ -8537,7 +8596,7 @@ sources:
   # live:false + heavy matrix, sized at the proof run, grain by the #45 arithmetic.
   live: false
   # IMF PAUSE 2026-12-24, see imf_commodity. Before the pause: the updater-heavy matrix.
-  paused: updates are on hold until the IMF confirms its terms for automatic downloads
+  paused: updates are on hold by our decision
   scripts:
   - jobs/ingest_imf_direct.py
   strategy: bulk_snapshot_if_changed
@@ -8556,6 +8615,7 @@ sources:
       calling the module's own current_vintage(): NA_MAIN -> NA_MAIN:1.0.0.
     name: National Accounts Main Aggregates (NA_MAIN, formerly NAMAIN_IDC_N)
 - source_id: imf_icsd_direct
+  desktop_pass: small
   # upstream_verified — PROBED 2026-08-27. Two measured facts: (1) the last run
   # (2026-08-12) earned no_change — the fetcher requested observations newer than
   # 2019-12-31 from the current ICSD release and the API returned none (an earned
@@ -8574,7 +8634,7 @@ sources:
   # proof run, grain by the #45 arithmetic.
   live: false
   # IMF PAUSE 2026-12-24, see imf_commodity. Before the pause: the updater-heavy matrix.
-  paused: updates are on hold until the IMF confirms its terms for automatic downloads
+  paused: updates are on hold by our decision
   scripts:
   - jobs/ingest_imf_direct.py
   strategy: bulk_snapshot_if_changed
@@ -8593,6 +8653,7 @@ sources:
       calling the module's own current_vintage(): ICSD -> ICSD:1.0.0.
     name: Investment and Capital Stock Dataset (ICSD, successor to PGCS)
 - source_id: imf_fd_direct
+  desktop_pass: small
   # upstream_verified — PROBED 2026-08-27. Two measured facts: (1) the last run
   # (2026-08-12) earned no_change — the fetcher requested observations newer than
   # 2020-12-31 from the current FD release and the API returned none (an earned
@@ -8610,7 +8671,7 @@ sources:
   # live:false + heavy matrix, sized at the proof run, grain by the #45 arithmetic.
   live: false
   # IMF PAUSE 2026-12-24, see imf_commodity. Before the pause: the updater-heavy matrix.
-  paused: updates are on hold until the IMF confirms its terms for automatic downloads
+  paused: updates are on hold by our decision
   scripts:
   - jobs/ingest_imf_direct.py
   strategy: bulk_snapshot_if_changed
@@ -8629,6 +8690,7 @@ sources:
       calling the module's own current_vintage(): FD -> FD:6.0.0.
     name: Fiscal Decentralization (FD, formerly FISCALDECENTRALIZATION)
 - source_id: imf_hpd_direct
+  desktop_pass: small
   # upstream_verified — PROBED 2026-08-27. Two measured facts: (1) the last run
   # (2026-08-12) earned no_change — the fetcher requested observations newer than
   # 2015-12-31 from the current HPD release and the API returned none (an earned
@@ -8646,7 +8708,7 @@ sources:
   # proof run, grain by the #45 arithmetic.
   live: false
   # IMF PAUSE 2026-12-24, see imf_commodity. Before the pause: the updater-heavy matrix.
-  paused: updates are on hold until the IMF confirms its terms for automatic downloads
+  paused: updates are on hold by our decision
   scripts:
   - jobs/ingest_imf_direct.py
   strategy: bulk_snapshot_if_changed
@@ -8665,6 +8727,7 @@ sources:
       calling the module's own current_vintage(): HPD -> HPD:1.0.0.
     name: Historical Public Debt (HPD, formerly HPDD)
 - source_id: imf_gslgrghts_direct
+  desktop_pass: small
   # ADDED 2026-08-05 (cycle 15 of the econ-updater loop). The relay-era gender stores
   # (imf_gender_equality 295 + imf_gender_budgeting 288, both served-frozen) were
   # restructured into the GS_* family; this entry covers GS_LGRGHTS (legal rights).
@@ -8672,7 +8735,7 @@ sources:
   # heavy matrix, sized at the proof run, grain by the #45 arithmetic.
   live: false
   # IMF PAUSE 2026-12-24, see imf_commodity. Before the pause: the updater-heavy matrix.
-  paused: updates are on hold until the IMF confirms its terms for automatic downloads
+  paused: updates are on hold by our decision
   scripts:
   - jobs/ingest_imf_direct.py
   strategy: bulk_snapshot_if_changed
@@ -8691,6 +8754,7 @@ sources:
       calling the module's own current_vintage(): GS_LGRGHTS -> GS_LGRGHTS:1.0.1.
     name: Gender Statistics — legal rights (GS_LGRGHTS)
 - source_id: imf_gslepm_direct
+  desktop_pass: small
   # ADDED 2026-08-05 (cycle 15 of the econ-updater loop). The relay-era gender stores
   # (imf_gender_equality 295 + imf_gender_budgeting 288, both served-frozen) were
   # restructured into the GS_* family; this entry covers GS_LEPM (labor and employment).
@@ -8698,7 +8762,7 @@ sources:
   # heavy matrix, sized at the proof run, grain by the #45 arithmetic.
   live: false
   # IMF PAUSE 2026-12-24, see imf_commodity. Before the pause: the updater-heavy matrix.
-  paused: updates are on hold until the IMF confirms its terms for automatic downloads
+  paused: updates are on hold by our decision
   scripts:
   - jobs/ingest_imf_direct.py
   strategy: bulk_snapshot_if_changed
@@ -8717,6 +8781,7 @@ sources:
       calling the module's own current_vintage(): GS_LEPM -> GS_LEPM:2.0.0.
     name: Gender Statistics — labor and employment (GS_LEPM)
 - source_id: imf_gssdo_direct
+  desktop_pass: small
   # ADDED 2026-08-05 (cycle 15 of the econ-updater loop). The relay-era gender stores
   # (imf_gender_equality 295 + imf_gender_budgeting 288, both served-frozen) were
   # restructured into the GS_* family; this entry covers GS_SDO (seats and decision-making offices).
@@ -8724,7 +8789,7 @@ sources:
   # heavy matrix, sized at the proof run, grain by the #45 arithmetic.
   live: false
   # IMF PAUSE 2026-12-24, see imf_commodity. Before the pause: the updater-heavy matrix.
-  paused: updates are on hold until the IMF confirms its terms for automatic downloads
+  paused: updates are on hold by our decision
   scripts:
   - jobs/ingest_imf_direct.py
   strategy: bulk_snapshot_if_changed
@@ -8743,6 +8808,7 @@ sources:
       calling the module's own current_vintage(): GS_SDO -> GS_SDO:1.0.0.
     name: Gender Statistics — seats and decision-making offices (GS_SDO)
 - source_id: imf_gsatf_direct
+  desktop_pass: small
   # ADDED 2026-08-05 (cycle 15 of the econ-updater loop). The relay-era gender stores
   # (imf_gender_equality 295 + imf_gender_budgeting 288, both served-frozen) were
   # restructured into the GS_* family; this entry covers GS_ATF (access to finance).
@@ -8750,7 +8816,7 @@ sources:
   # heavy matrix, sized at the proof run, grain by the #45 arithmetic.
   live: false
   # IMF PAUSE 2026-12-24, see imf_commodity. Before the pause: the updater-heavy matrix.
-  paused: updates are on hold until the IMF confirms its terms for automatic downloads
+  paused: updates are on hold by our decision
   scripts:
   - jobs/ingest_imf_direct.py
   strategy: bulk_snapshot_if_changed
@@ -8769,6 +8835,7 @@ sources:
       calling the module's own current_vintage(): GS_ATF -> GS_ATF:1.0.0.
     name: Gender Statistics — access to finance (GS_ATF)
 - source_id: imf_gsli_direct
+  desktop_pass: small
   # ADDED 2026-08-05 (cycle 15 of the econ-updater loop). The relay-era gender stores
   # (imf_gender_equality 295 + imf_gender_budgeting 288, both served-frozen) were
   # restructured into the GS_* family; this entry covers GS_LI (labor and income).
@@ -8776,7 +8843,7 @@ sources:
   # heavy matrix, sized at the proof run, grain by the #45 arithmetic.
   live: false
   # IMF PAUSE 2026-12-24, see imf_commodity. Before the pause: the updater-heavy matrix.
-  paused: updates are on hold until the IMF confirms its terms for automatic downloads
+  paused: updates are on hold by our decision
   scripts:
   - jobs/ingest_imf_direct.py
   strategy: bulk_snapshot_if_changed
@@ -8795,6 +8862,7 @@ sources:
       calling the module's own current_vintage(): GS_LI -> GS_LI:1.0.0.
     name: Gender Statistics — labor and income (GS_LI)
 - source_id: imf_er_direct
+  desktop_pass: small
   # ADDED 2026-08-05 (cycle 16 of the econ-updater loop). NEW COVERAGE: the successor
   # home of dismembered IFS's exchange-rate family (5,918 frozen E* series had no path
   # forward). ER (IMF.STA) found by the IFS-families keyword sweep. current_vintage()
@@ -8802,7 +8870,7 @@ sources:
   # proof run, grain by the #45 arithmetic.
   live: false
   # IMF PAUSE 2026-12-24, see imf_commodity. Before the pause: the updater-heavy matrix.
-  paused: updates are on hold until the IMF confirms its terms for automatic downloads
+  paused: updates are on hold by our decision
   scripts:
   - jobs/ingest_imf_direct.py
   strategy: bulk_snapshot_if_changed
@@ -8821,13 +8889,14 @@ sources:
       calling the module's own current_vintage(): ER -> ER:4.0.1.
     name: Exchange Rates (ER)
 - source_id: imf_eer_direct
+  desktop_pass: small
   # ADDED 2026-08-05 (cycle 17 of the econ-updater loop). NEW COVERAGE: effective
   # exchange-rate indices (real + nominal), sibling of imf_er_direct from the
   # IFS-families sweep. current_vintage() CALLED live 2026-08-05: EER -> EER:6.0.0.
   # live:false + heavy matrix, sized at the proof run, grain by the #45 arithmetic.
   live: false
   # IMF PAUSE 2026-12-24, see imf_commodity. Before the pause: the updater-heavy matrix.
-  paused: updates are on hold until the IMF confirms its terms for automatic downloads
+  paused: updates are on hold by our decision
   scripts:
   - jobs/ingest_imf_direct.py
   strategy: bulk_snapshot_if_changed
@@ -8854,6 +8923,7 @@ sources:
       calling the module's own current_vintage(): EER -> EER:6.0.0.
     name: Effective Exchange Rate (EER)
 - source_id: imf_ls_direct
+  desktop_pass: small
   # ADDED 2026-08-05 (cycle 18 of the econ-updater loop). NEW COVERAGE: the successor
   # home of dismembered IFS's labor family (3,049 frozen L* series). LS (IMF.STA)
   # found by the IFS-families sweep. current_vintage() CALLED live 2026-08-05:
@@ -8861,7 +8931,7 @@ sources:
   # #45 arithmetic.
   live: false
   # IMF PAUSE 2026-12-24, see imf_commodity. Before the pause: the updater-heavy matrix.
-  paused: updates are on hold until the IMF confirms its terms for automatic downloads
+  paused: updates are on hold by our decision
   scripts:
   - jobs/ingest_imf_direct.py
   strategy: bulk_snapshot_if_changed
@@ -8880,6 +8950,7 @@ sources:
       calling the module's own current_vintage(): LS -> LS:9.0.0.
     name: Labor Statistics (LS)
 - source_id: imf_pi_direct
+  desktop_pass: small
   # upstream_verified — PROBED 2026-08-27. Two measured facts: (1) the last run
   # (2026-08-12) earned no_change — the fetcher requested observations newer than
   # 2026-04-30 from the current PI release and the API returned none (an earned
@@ -8897,7 +8968,7 @@ sources:
   # #45 arithmetic.
   live: false
   # IMF PAUSE 2026-12-24, see imf_commodity. Before the pause: the updater-heavy matrix.
-  paused: updates are on hold until the IMF confirms its terms for automatic downloads
+  paused: updates are on hold by our decision
   scripts:
   - jobs/ingest_imf_direct.py
   strategy: bulk_snapshot_if_changed
@@ -8916,6 +8987,7 @@ sources:
       calling the module's own current_vintage(): PI -> PI:2.0.0.
     name: Production Indexes (PI)
 - source_id: imf_piwca_direct
+  desktop_pass: small
   # upstream_verified — PROBED 2026-08-27. Two measured facts: (1) the last run
   # (2026-08-12) earned no_change — the fetcher requested observations newer than
   # 2026-04-30 from the current PI_WCA release and the API returned none (an earned
@@ -8932,7 +9004,7 @@ sources:
   # proof run, grain by the #45 arithmetic.
   live: false
   # IMF PAUSE 2026-12-24, see imf_commodity. Before the pause: the updater-heavy matrix.
-  paused: updates are on hold until the IMF confirms its terms for automatic downloads
+  paused: updates are on hold by our decision
   scripts:
   - jobs/ingest_imf_direct.py
   strategy: bulk_snapshot_if_changed
@@ -8951,6 +9023,7 @@ sources:
       calling the module's own current_vintage(): PI_WCA -> PI_WCA:1.0.0.
     name: Production Indexes, World and Country Group Aggregates (PI_WCA)
 - source_id: imf_qgfs_direct
+  desktop_pass: big
   # ADDED 2026-08-05 (cycle 21 of the econ-updater loop — the LAST actionable queue
   # item). NEW COVERAGE: quarterly GFS, found during the gfsr coverage comparison.
   # current_vintage() CALLED live 2026-08-05: QGFS -> QGFS:12.0.0. Ignore the dated
@@ -8958,7 +9031,7 @@ sources:
   # grain by the #45 arithmetic.
   live: false
   # IMF PAUSE 2026-12-24, see imf_commodity. Before the pause: the updater-heavy matrix.
-  paused: updates are on hold until the IMF confirms its terms for automatic downloads
+  paused: updates are on hold by our decision
   scripts:
   - jobs/ingest_imf_direct.py
   strategy: bulk_snapshot_if_changed
@@ -8977,6 +9050,7 @@ sources:
       calling the module's own current_vintage(): QGFS -> QGFS:12.0.0.
     name: Quarterly Government Finance Statistics (QGFS)
 - source_id: imf_pip_direct
+  desktop_pass: big
   # upstream_verified — PROBED 2026-08-27. Two measured facts: (1) the last run
   # (2026-08-11) earned no_change — the fetcher requested observations newer than
   # 2025-06-30 from the current PIP release and the API returned none (an earned
@@ -9001,7 +9075,7 @@ sources:
   # PIP -> PIP:5.0.0.
   live: false
   # IMF PAUSE 2026-12-24, see imf_commodity. Before the pause: the updater-heavy matrix.
-  paused: updates are on hold until the IMF confirms its terms for automatic downloads
+  paused: updates are on hold by our decision
   scripts:
   - jobs/ingest_imf_direct.py
   strategy: bulk_snapshot_if_changed
@@ -9024,7 +9098,7 @@ sources:
   # fetcher and has never auto-updated. EXACT dataflow id read from IMF's own catalogue.
   live: false
   # IMF PAUSE 2026-12-24, see imf_commodity. Before the pause: live: true.
-  paused: updates are on hold until the IMF confirms its terms for automatic downloads
+  paused: updates are on hold by our decision
   scripts:
   - jobs/ingest_imf_direct.py
   strategy: bulk_snapshot_if_changed
@@ -9047,7 +9121,7 @@ sources:
   # with dataflow CPIS (Coordinated Portfolio Investment Survey), which is our separate imf_cpis.
   live: false
   # IMF PAUSE 2026-12-24, see imf_commodity. Before the pause: live: true.
-  paused: updates are on hold until the IMF confirms its terms for automatic downloads
+  paused: updates are on hold by our decision
   scripts:
   - jobs/ingest_imf_direct.py
   strategy: bulk_snapshot_if_changed
@@ -9068,7 +9142,7 @@ sources:
 - source_id: imf_fsic_direct
   live: false
   # IMF PAUSE 2026-12-24, see imf_commodity. Before the pause: live: true.
-  paused: updates are on hold until the IMF confirms its terms for automatic downloads
+  paused: updates are on hold by our decision
   scripts:
   - jobs/ingest_imf_direct.py
   strategy: bulk_snapshot_if_changed
@@ -9089,7 +9163,7 @@ sources:
 - source_id: imf_fsibsis_direct
   live: false
   # IMF PAUSE 2026-12-24, see imf_commodity. Before the pause: live: true.
-  paused: updates are on hold until the IMF confirms its terms for automatic downloads
+  paused: updates are on hold by our decision
   scripts:
   - jobs/ingest_imf_direct.py
   strategy: bulk_snapshot_if_changed
@@ -9110,7 +9184,7 @@ sources:
 - source_id: imf_fsicdm_direct
   live: false
   # IMF PAUSE 2026-12-24, see imf_commodity. Before the pause: live: true.
-  paused: updates are on hold until the IMF confirms its terms for automatic downloads
+  paused: updates are on hold by our decision
   scripts:
   - jobs/ingest_imf_direct.py
   strategy: bulk_snapshot_if_changed
@@ -9129,9 +9203,10 @@ sources:
       FSICDM -> FSICDM:7.0.0.
     name: Financial Soundness Indicators — Concentration and Distribution Measures
 - source_id: imf_gfssoo_direct
+  desktop_pass: small
   live: false
   # IMF PAUSE 2026-12-24, see imf_commodity. Before the pause: the updater-heavy matrix.
-  paused: updates are on hold until the IMF confirms its terms for automatic downloads
+  paused: updates are on hold by our decision
   # ROUTED TO updater-heavy 2026-08-01. Measured first-hand at api.imf.org:
   #   GFS_SOO 667,386 series (482 s to return ONE observation each)
   #   GFS_COFOG 374,401   GFS_BS 297,673   GFS_SFCP 162,241
@@ -9200,9 +9275,10 @@ sources:
       GFS_SOO -> GFS_SOO:12.0.0. LARGEST of the family: 475,049 series over 220 indicators; a serieskeysonly listing alone is ~57 MB. Covers BOTH legacy imf_gfse (its G26* codes) and imf_gfsmab (its G11*/G12* codes).
     name: Government Finance Statistics — Statement of Operations
 - source_id: imf_gfscofog_direct
+  desktop_pass: small
   live: false
   # IMF PAUSE 2026-12-24, see imf_commodity. Before the pause: the updater-heavy matrix.
-  paused: updates are on hold until the IMF confirms its terms for automatic downloads
+  paused: updates are on hold by our decision
   # ROUTED TO updater-heavy 2026-08-01. Measured first-hand at api.imf.org:
   #   GFS_SOO 667,386 series (482 s to return ONE observation each)
   #   GFS_COFOG 374,401   GFS_BS 297,673   GFS_SFCP 162,241
@@ -9276,7 +9352,7 @@ sources:
   # version (GFS_SSUC:10.0.0), a matching stored vintage skips and a stale one re-fetches.
   live: false
   # IMF PAUSE 2026-12-24, see imf_commodity. Before the pause: live: true and the updater-heavy matrix.
-  paused: updates are on hold until the IMF confirms its terms for automatic downloads
+  paused: updates are on hold by our decision
   # ROUTED TO updater-heavy 2026-08-01. Measured first-hand at api.imf.org:
   #   GFS_SOO 667,386 series (482 s to return ONE observation each)
   #   GFS_COFOG 374,401   GFS_BS 297,673   GFS_SFCP 162,241
@@ -9339,9 +9415,10 @@ sources:
       GFS_SSUC -> GFS_SSUC:10.0.0. Corresponds to legacy imf_gfsssuc.
     name: Government Finance Statistics — Statement of Sources and Uses of Cash
 - source_id: imf_gfsbs_direct
+  desktop_pass: small
   live: false
   # IMF PAUSE 2026-12-24, see imf_commodity. Before the pause: the updater-heavy matrix.
-  paused: updates are on hold until the IMF confirms its terms for automatic downloads
+  paused: updates are on hold by our decision
   # ROUTED TO updater-heavy 2026-08-01. Measured first-hand at api.imf.org:
   #   GFS_SOO 667,386 series (482 s to return ONE observation each)
   #   GFS_COFOG 374,401   GFS_BS 297,673   GFS_SFCP 162,241
@@ -9410,9 +9487,10 @@ sources:
       GFS_BS -> GFS_BS:12.0.0. Corresponds to legacy imf_gfsibs.
     name: Government Finance Statistics — Balance Sheet
 - source_id: imf_gfssfcp_direct
+  desktop_pass: small
   live: false
   # IMF PAUSE 2026-12-24, see imf_commodity. Before the pause: the updater-heavy matrix.
-  paused: updates are on hold until the IMF confirms its terms for automatic downloads
+  paused: updates are on hold by our decision
   # ROUTED TO updater-heavy 2026-08-01. Measured first-hand at api.imf.org:
   #   GFS_SOO 667,386 series (482 s to return ONE observation each)
   #   GFS_COFOG 374,401   GFS_BS 297,673   GFS_SFCP 162,241
@@ -9485,7 +9563,7 @@ sources:
   # GFS_SOEF:11.0.0, skip on match, re-fetch when stale.
   live: false
   # IMF PAUSE 2026-12-24, see imf_commodity. Before the pause: live: true and the updater-heavy matrix.
-  paused: updates are on hold until the IMF confirms its terms for automatic downloads
+  paused: updates are on hold by our decision
   # ROUTED TO updater-heavy 2026-08-01. Measured first-hand at api.imf.org:
   #   GFS_SOO 667,386 series (482 s to return ONE observation each)
   #   GFS_COFOG 374,401   GFS_BS 297,673   GFS_SFCP 162,241
@@ -9550,7 +9628,7 @@ sources:
 - source_id: imf_whdreo_direct
   live: false
   # IMF PAUSE 2026-12-24, see imf_commodity. Before the pause: live: true.
-  paused: updates are on hold until the IMF confirms its terms for automatic downloads
+  paused: updates are on hold by our decision
   scripts:
   - jobs/ingest_imf_direct.py
   strategy: bulk_snapshot_if_changed
@@ -9802,11 +9880,10 @@ sources:
       7,764 series, Health gate OK with newest observed period 2024-01-01 (period-start dating).
       So 2024-01-01 is the newest non-projection period in our published id set from that release,
       not a stalled fetch.
-      Mechanism: this unit is annual. It is refreshed only by a due run (328.5 d = 365 x 0.9 after
-      its last success, base.cadence_due) or by a forced run; there is no stamp probe, because
-      orchestrate prints NOT DUE
-      before detect_change runs. A new FAO release is NOT fetched by itself: re-read the index and
-      force a run when DateUpdate for GCE moves.
+      Mechanism: this unit is annual, so its regular pass is due 328.5 d (365 x 0.9) after its last
+      success (base.cadence_due). Between those passes its entry in FAO's index is read about once a
+      week (RELEASE_CHECK, strategies/base.py), and a new DateUpdate or FileSize for GCE starts a pass
+      (held while the unit is in ask_again.NEEDS_COPY).
       The store also carries projections to 2050-01-01 (7,153 of 7,713 values forward-dated on the
       2026-10-10 state copy; after this run the gate counted 624 observed cursors, all
       older than 730 d, against 7,764 series). They are excluded from the recency signal, and without this claim
@@ -9862,11 +9939,10 @@ sources:
       6,536 series, Health gate OK with newest observed period 2024-01-01 (period-start dating).
       So 2024-01-01 is the newest non-projection period in our published id set from that release,
       not a stalled fetch.
-      Mechanism: this unit is annual. It is refreshed only by a due run (328.5 d = 365 x 0.9 after
-      its last success, base.cadence_due) or by a forced run; there is no stamp probe, because
-      orchestrate prints NOT DUE
-      before detect_change runs. A new FAO release is NOT fetched by itself: re-read the index and
-      force a run when DateUpdate for GLE moves.
+      Mechanism: this unit is annual, so its regular pass is due 328.5 d (365 x 0.9) after its last
+      success (base.cadence_due). Between those passes its entry in FAO's index is read about once a
+      week (RELEASE_CHECK, strategies/base.py), and a new DateUpdate or FileSize for GLE starts a pass
+      (held while the unit is in ask_again.NEEDS_COPY).
       The store also carries projections to 2050-01-01 (5,911 of 6,210 values forward-dated on the
       2026-10-10 state copy; after this run the gate counted 606 observed cursors, all
       older than 730 d, against 6,536 series). They are excluded from the recency signal, and without this claim
@@ -9920,10 +9996,11 @@ sources:
       Coverage: the reader is restrict_to_published, so this covers our published ids only;
       938 of 5,440 published ids are a frozen tail (dropped items, no successor) that no code
       refreshes (rv_coverage.out, 2026-11-24).
-      Mechanism: this unit is annual and prints NOT DUE before any probe, and a claimed unit gets
-      no early re-check, so a new FAO release is NOT fetched by itself. Nothing re-reads the
-      index automatically yet. The coordinator re-reads it on 2026-12-29; when RP's DateUpdate
-      moves, withdraw this claim and force a single-source run (the fetcher follows FileLocation).
+      Mechanism: this unit is annual, so its regular pass is due 328.5 d (365 x 0.9) after its last
+      success (base.cadence_due). Between those passes its entry in FAO's index is read about once a
+      week (RELEASE_CHECK, strategies/base.py), and a new DateUpdate or FileSize for RP starts a pass
+      (held while the unit is in ask_again.NEEDS_COPY).
+      When it does, withdraw this claim.
       Lapses to ATTENTION 180 days after checked (after 2027-06-19T00:00Z): that is the re-probe
       date, before the next regular annual tick (about 2027-07-03). RP's next update on last
       year's timing is about 2027-07-30, after the lapse.
@@ -9985,14 +10062,12 @@ sources:
       Coverage: the reader is restrict_to_published, so this covers our published ids only;
       961 of 2,468 published ids are a frozen tail (redenominated and dropped elements) that no
       code refreshes (rv_coverage.out, 2026-11-24).
-      Mechanism: this unit is annual and prints NOT DUE before any probe, and a claimed unit gets
-      no early re-check, so a new FAO release is NOT fetched by itself. Nothing re-reads the
-      index automatically yet. The coordinator re-reads it on 2026-12-29.
-      DATED RE-PROBE (the condition of this claim): IC was last updated 2026-04-17, so its next
-      update on last year's timing is about 2027-04-17, inside this claim's life. Re-read the
-      FAO index on or before 2027-04-10. If IC's DateUpdate has moved, withdraw this claim and
-      force a single-source run (the fetcher follows FileLocation). If it has not moved, write
-      that read's time, sha256 and DateUpdate here and move checked to its date.
+      Mechanism: this unit is annual, so its regular pass is due 328.5 d (365 x 0.9) after its last
+      success (base.cadence_due). Between those passes its entry in FAO's index is read about once a
+      week (RELEASE_CHECK, strategies/base.py), and a new DateUpdate or FileSize for IC starts a pass
+      (held while the unit is in ask_again.NEEDS_COPY).
+      IC was last updated 2026-04-17, so its next update on last year's timing is about 2027-04-17,
+      inside this claim's life: the weekly look should find it. When it does, withdraw this claim.
       Lapses to ATTENTION 180 days after checked (after 2027-06-19T00:00Z), before the next
       regular annual tick (about 2027-07-10).
   live: true
@@ -10055,11 +10130,10 @@ sources:
       2,935 series, Health gate OK with newest observed period 2024-01-01 (period-start dating).
       So 2024-01-01 is the newest non-projection period in our published id set from that release,
       not a stalled fetch.
-      Mechanism: this unit is annual. It is refreshed only by a due run (328.5 d = 365 x 0.9 after
-      its last success, base.cadence_due) or by a forced run; there is no stamp probe, because
-      orchestrate prints NOT DUE
-      before detect_change runs. A new FAO release is NOT fetched by itself: re-read the index and
-      force a run when DateUpdate for GCE moves.
+      Mechanism: this unit is annual, so its regular pass is due 328.5 d (365 x 0.9) after its last
+      success (base.cadence_due). Between those passes its entry in FAO's index is read about once a
+      week (RELEASE_CHECK, strategies/base.py), and a new DateUpdate or FileSize for GCE starts a pass
+      (held while the unit is in ask_again.NEEDS_COPY).
       The store also carries projections to 2050-01-01 (2,608 of 2,900 values forward-dated on the
       2026-10-10 state copy; after this run the gate counted 340 observed cursors, all
       older than 730 d, against 2,935 series). They are excluded from the recency signal, and without this claim
@@ -10113,11 +10187,10 @@ sources:
       3,986 series, Health gate OK with newest observed period 2024-01-01 (period-start dating).
       So 2024-01-01 is the newest non-projection period in our published id set from that release,
       not a stalled fetch.
-      Mechanism: this unit is annual. It is refreshed only by a due run (328.5 d = 365 x 0.9 after
-      its last success, base.cadence_due) or by a forced run; there is no stamp probe, because
-      orchestrate prints NOT DUE
-      before detect_change runs. A new FAO release is NOT fetched by itself: re-read the index and
-      force a run when DateUpdate for GN moves.
+      Mechanism: this unit is annual, so its regular pass is due 328.5 d (365 x 0.9) after its last
+      success (base.cadence_due). Between those passes its entry in FAO's index is read about once a
+      week (RELEASE_CHECK, strategies/base.py), and a new DateUpdate or FileSize for GN starts a pass
+      (held while the unit is in ask_again.NEEDS_COPY).
       This source has no forward-dated values (0 on the 2026-10-10 state copy), so without this
       claim the data clock fires at the 2026-12-31 gate (2024-01-01 + 1,095 d).
       Lapses to ATTENTION 180 days after checked (after 2027-05-25T00:00Z), and stops applying the
@@ -10151,7 +10224,8 @@ sources:
     raw + 23 re-keyed after value verification: Forest land->Forestland item
     re-code, CO2eq->CO2 net element re-code). The rest are a prior-methodology
     vintage whose values match no current key — frozen rather than spliced.
-    Source='FAO TIER 1' pinned (all UNFCCC rows collide).
+    Source='FAO TIER 1 (biomass)' pinned: since FAO's release of 2026-11-06 our series
+    have this label, and 'FAO TIER 1' has other values.
   cadence: annual
   refresh_cost: small
   out_dir: fao_gf
@@ -10200,11 +10274,10 @@ sources:
       2,955 series, Health gate OK with newest observed period 2024-01-01 (period-start dating).
       So 2024-01-01 is the newest non-projection period in our published id set from that release,
       not a stalled fetch.
-      Mechanism: this unit is annual. It is refreshed only by a due run (328.5 d = 365 x 0.9 after
-      its last success, base.cadence_due) or by a forced run; there is no stamp probe, because
-      orchestrate prints NOT DUE
-      before detect_change runs. A new FAO release is NOT fetched by itself: re-read the index and
-      force a run when DateUpdate for GT moves.
+      Mechanism: this unit is annual, so its regular pass is due 328.5 d (365 x 0.9) after its last
+      success (base.cadence_due). Between those passes its entry in FAO's index is read about once a
+      week (RELEASE_CHECK, strategies/base.py), and a new DateUpdate or FileSize for GT starts a pass
+      (held while the unit is in ask_again.NEEDS_COPY).
       The store also carries projections to 2050-01-01 (2,198 of 2,857 values forward-dated on the
       2026-10-10 state copy; after this run the gate counted 767 observed cursors, all
       older than 730 d, against 2,955 series). They are excluded from the recency signal, and without this claim
@@ -10257,10 +10330,11 @@ sources:
       Coverage: the reader is restrict_to_published, so this covers our published ids only;
       7 of 519 published ids are a frozen tail that no code refreshes (rv_coverage.out,
       2026-11-24).
-      Mechanism: this unit is annual and prints NOT DUE before any probe, and a claimed unit gets
-      no early re-check, so a new FAO release is NOT fetched by itself. Nothing re-reads the
-      index automatically yet. The coordinator re-reads it on 2026-12-29; when RP's DateUpdate
-      moves, withdraw this claim and force a single-source run (the fetcher follows FileLocation).
+      Mechanism: this unit is annual, so its regular pass is due 328.5 d (365 x 0.9) after its last
+      success (base.cadence_due). Between those passes its entry in FAO's index is read about once a
+      week (RELEASE_CHECK, strategies/base.py), and a new DateUpdate or FileSize for RP starts a pass
+      (held while the unit is in ask_again.NEEDS_COPY).
+      When it does, withdraw this claim.
       Lapses to ATTENTION 180 days after checked (after 2027-06-19T00:00Z): that is the re-probe
       date, before the next regular annual tick (about 2027-07-03). RP's next update on last
       year's timing is about 2027-07-30, after the lapse.
@@ -10312,11 +10386,10 @@ sources:
       1,484 series, Health gate OK with newest observed period 2024-01-01 (period-start dating).
       So 2024-01-01 is the newest non-projection period in our published id set from that release,
       not a stalled fetch.
-      Mechanism: this unit is annual. It is refreshed only by a due run (328.5 d = 365 x 0.9 after
-      its last success, base.cadence_due) or by a forced run; there is no stamp probe, because
-      orchestrate prints NOT DUE
-      before detect_change runs. A new FAO release is NOT fetched by itself: re-read the index and
-      force a run when DateUpdate for GCE moves.
+      Mechanism: this unit is annual, so its regular pass is due 328.5 d (365 x 0.9) after its last
+      success (base.cadence_due). Between those passes its entry in FAO's index is read about once a
+      week (RELEASE_CHECK, strategies/base.py), and a new DateUpdate or FileSize for GCE starts a pass
+      (held while the unit is in ask_again.NEEDS_COPY).
       The store also carries projections to 2050-01-01 (1,394 of 1,485 values forward-dated on the
       2026-10-10 state copy; after this run the gate counted 91 observed cursors, all
       older than 730 d, against 1,484 series). They are excluded from the recency signal, and without this claim
@@ -10364,11 +10437,10 @@ sources:
       325 series, Health gate OK with newest observed period 2024-01-01 (period-start dating).
       So 2024-01-01 is the newest non-projection period in our published id set from that release,
       not a stalled fetch.
-      Mechanism: this unit is annual. It is refreshed only by a due run (328.5 d = 365 x 0.9 after
-      its last success, base.cadence_due) or by a forced run; there is no stamp probe, because
-      orchestrate prints NOT DUE
-      before detect_change runs. A new FAO release is NOT fetched by itself: re-read the index and
-      force a run when DateUpdate for GCE moves.
+      Mechanism: this unit is annual, so its regular pass is due 328.5 d (365 x 0.9) after its last
+      success (base.cadence_due). Between those passes its entry in FAO's index is read about once a
+      week (RELEASE_CHECK, strategies/base.py), and a new DateUpdate or FileSize for GCE starts a pass
+      (held while the unit is in ask_again.NEEDS_COPY).
       The store also carries projections to 2050-01-01 (311 of 324 values forward-dated on the
       2026-10-10 state copy; after this run the gate counted 19 observed cursors, all
       older than 730 d, against 325 series). They are excluded from the recency signal, and without this claim
@@ -10514,6 +10586,7 @@ sources:
     confidence: high
     name: World Happiness Report — Figure 2.1 (Gallup/WHR written grant)
 - source_id: wid
+  desktop_pass: big
   # CLOUD-INFEASIBLE - measured 95,888,122 rows in a single file (wid.parquet),
   # about 6.7 GB once decoded into Arrow. merge_and_write materialises the whole
   # existing parquet per call, so that is the peak for ONE merge against a 16 GB runner.

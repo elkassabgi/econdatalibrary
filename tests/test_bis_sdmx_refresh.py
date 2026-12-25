@@ -10,9 +10,11 @@ import datetime as dt
 import hashlib
 import json
 import os
+import shutil
 import sqlite3
 import sys
 import types
+import zipfile
 
 import pytest
 
@@ -108,6 +110,235 @@ def _run(tmp_path, monkeypatch, bodies, cat_ids=CAT_IDS, zips=None):
 def _vint(tmp_path):
     p = tmp_path / B.SDMX_SIDECAR
     return json.loads(p.read_text()) if p.exists() else {}
+
+
+# ---- the API is down: the slice comes from the flow's bulk file ----------------------------------------
+
+BULK_HDR = ",".join(f"{h}:{h.lower()} label" if i > 2 else h for i, h in enumerate(HDR.split(",")))
+NAMES = {"CA": "Canada", "US": "United States", "M": "Monthly", "D": "Daily"}
+
+
+def _bulk_line(freq, cc, period, value, structure="BIS:WS_CBPOL(1.0)"):
+    """The shape of the publisher's file: labels in the cells, a quoted text with a comma."""
+    return (f"dataflow,{structure}: Central bank policy rates,I,{freq}: {NAMES[freq]},{cc}: {NAMES[cc]},{period},{value},"
+            f"368: Per cent per year,0: Units,,\"From 1999: target, overnight\",4: Four,,,,A: Normal value,F: Free,")
+
+
+def _bulk_zip(tmp_path, lines, cut=0):
+    p = tmp_path / "flow.zip"
+    with zipfile.ZipFile(str(p), "w", zipfile.ZIP_DEFLATED) as z:
+        z.writestr("WS_CBPOL_csv_flat.csv", BULK_HDR + "\n" + "\n".join(lines) + "\n")
+    b = p.read_bytes()
+    if cut:
+        p.write_bytes(b[:-cut])
+    return str(p)
+
+
+B_LINES = [_bulk_line("M", "CA", "", ""),              # no period, no value: seen in the CBS file, not in this one
+           _bulk_line("M", "CA", "2026-04", 2.75), _bulk_line("M", "CA", "2026-10", 2.5),
+           _bulk_line("D", "CA", "2026-05-26", 2.75), _bulk_line("D", "US", "2026-05-26", 4.375),
+           _bulk_line("M", "US", "2026-04", 4.375), _bulk_line("M", "US", "2026-10", 4.125)]
+DOWN = (503, b"<html>all pods are down</html>")
+
+
+def _run_bulk(tmp_path, monkeypatch, bodies, zip_path, stale_days=36500):
+    asked = []
+    (tmp_path / "root" / "data" / "catalog.db").unlink(missing_ok=True)      # a second pass in one test
+
+    def fake_download(sess, url, dest):
+        asked.append(url)
+        if zip_path is None:
+            raise OSError("no bulk file")
+        shutil.copyfile(zip_path, dest)
+
+    monkeypatch.setattr(B, "_download", fake_download)
+    monkeypatch.setattr(B, "BULK_STALE_DAYS", stale_days)
+    res, calls = _run(tmp_path, monkeypatch, bodies)
+    return res, calls, asked
+
+
+def test_a_dead_api_takes_the_slices_from_the_bulk_file(tmp_path, monkeypatch):
+    _store(tmp_path, STORE)
+    z = _bulk_zip(tmp_path, B_LINES)
+    res, calls, asked = _run_bulk(tmp_path, monkeypatch, {"M": [DOWN], "D": [DOWN]}, z)
+    assert res.status == "ok", res
+    assert asked == ["https://data.bis.org/static/bulk/WS_CBPOL_csv_flat.zip"], "one download for the flow"
+    assert set(res.changed_keys) == {"WS_CBPOL:CA", "WS_CBPOL:US"}, res.changed_keys
+    assert _rows(tmp_path) == sorted(STORE + [("M.CA", dt.date(2026, 10, 1), 2.5), ("M.US", dt.date(2026, 10, 1), 4.125)])
+    assert set(_vint(tmp_path)) == {"WS_CBPOL:M@bulk", "WS_CBPOL:D@bulk"}
+    # the same file again: nothing merges, and the API's own hash was never written
+    before = os.path.getmtime(str(tmp_path / "WS_CBPOL.parquet"))
+    res, _, _ = _run_bulk(tmp_path, monkeypatch, {"M": [DOWN], "D": [DOWN]}, z)
+    assert res.changed_keys == {} and os.path.getmtime(str(tmp_path / "WS_CBPOL.parquet")) == before
+
+
+def test_a_connection_error_also_goes_to_the_bulk_file(tmp_path, monkeypatch):
+    _store(tmp_path, STORE)
+    res, _, asked = _run_bulk(tmp_path, monkeypatch, {"M": [OSError("refused")], "D": [D_SAME]}, _bulk_zip(tmp_path, B_LINES))
+    assert len(asked) == 1 and ("M.US", dt.date(2026, 10, 1), 4.125) in _rows(tmp_path)
+    assert set(_vint(tmp_path)) == {"WS_CBPOL:M@bulk", "WS_CBPOL:D"}
+
+
+def test_a_working_api_or_a_404_never_asks_for_the_bulk_file(tmp_path, monkeypatch):
+    _store(tmp_path, STORE)
+    z = _bulk_zip(tmp_path, B_LINES)
+    _, _, asked = _run_bulk(tmp_path, monkeypatch, {"M": [M_NEW], "D": [D_NEW]}, z)
+    assert asked == []
+    _store(tmp_path, STORE)
+    (tmp_path / B.SDMX_SIDECAR).unlink()
+    res, _, asked = _run_bulk(tmp_path, monkeypatch, {"M": [(404, b"")], "D": [D_NEW]}, z)
+    assert asked == [] and res.status == "partial" and "404" in res.error, res
+
+
+def test_no_api_and_no_bulk_file_is_named_and_the_zip_is_asked_once(tmp_path, monkeypatch):
+    _store(tmp_path, STORE)
+    try:
+        res, _, asked = _run_bulk(tmp_path, monkeypatch, {"M": [DOWN], "D": [DOWN]}, None)
+        text, status = str(res.error), res.status
+    except Exception as e:                                   # noqa: BLE001 - finalize may raise a transient
+        text, status, asked = str(e), "raised", [1]
+    assert status != "ok" and "503" in text and "bulk file" in text, (status, text)
+    assert "KeyError" not in text and text.count("no bulk file") == 2, "the first reason, for both FREQ"
+    assert len(asked) == 1 and _rows(tmp_path) == sorted(STORE) and _vint(tmp_path) == {}
+
+
+def test_a_cut_bulk_file_never_merges(tmp_path, monkeypatch):
+    _store(tmp_path, STORE)
+    res, _, _ = _run_bulk(tmp_path, monkeypatch, {"M": [DOWN], "D": [D_NEW]}, _bulk_zip(tmp_path, B_LINES, cut=30))
+    assert res.status == "partial" and "BadZipFile" in res.error, res
+    assert "WS_CBPOL:M@bulk" not in _vint(tmp_path)
+    assert not any(k == "M.US" and d == dt.date(2026, 10, 1) for k, d, _ in _rows(tmp_path))
+
+
+def test_a_bulk_file_older_than_the_store_never_merges(tmp_path, monkeypatch):
+    """The last series is complete, so only the comparison with the store's newest date can see it."""
+    _store(tmp_path, STORE + [("M.CA", dt.date(2026, 11, 1), 2.5)])
+    old = [x.replace(",2.75,", ",9.99,") for x in B_LINES]
+    res, _, _ = _run_bulk(tmp_path, monkeypatch, {"M": [DOWN], "D": [D_SAME]}, _bulk_zip(tmp_path, old))
+    assert res.status == "partial" and "before the store's 2026-11-01" in res.error, res
+    assert not any(v == 9.99 for _, _, v in _rows(tmp_path))
+
+
+def test_an_old_bulk_file_whose_monthly_slice_looks_new_never_merges(tmp_path, monkeypatch):
+    """M moves once a month; D in the same file shows the file's age. D is not even asked from the bulk here."""
+    _store(tmp_path, STORE + [("D.CA", dt.date(2026, 11, 20), 2.25)])
+    d_api = _body([_line("D", "CA", "2026-11-20", 2.25), _line("D", "US", "2026-05-26", 4.375)])
+    res, _, _ = _run_bulk(tmp_path, monkeypatch, {"M": [DOWN], "D": [d_api]}, _bulk_zip(tmp_path, B_LINES))
+    assert res.status == "partial" and "its D ends 2026-05-26, before the store's 2026-11-20" in res.error, res
+    assert not any(k.startswith("M.") and d == dt.date(2026, 10, 1) for k, d, _ in _rows(tmp_path))
+
+
+def test_the_api_repairs_an_old_bulk_value_although_its_body_is_unchanged(tmp_path, monkeypatch):
+    """API body Z (a revision) merges; the API goes down and an older bulk file puts the old value back; the API
+    returns with the SAME Z. Without the removed hash Z would read as unchanged and the old value would stay."""
+    _store(tmp_path, STORE)
+    z_body = _body([_line("M", "CA", "2026-04", 2.75), _line("M", "CA", "2026-10", 2.25),        # 2.5 -> 2.25
+                    _line("M", "US", "2026-04", 4.375), _line("M", "US", "2026-10", 4.125)])
+    key = ("M.CA", dt.date(2026, 10, 1))
+    val = lambda: {(k, d): v for k, d, v in _rows(tmp_path)}[key]                                 # noqa: E731
+    z = _bulk_zip(tmp_path, B_LINES)
+    _run_bulk(tmp_path, monkeypatch, {"M": [z_body], "D": [D_SAME]}, z)
+    assert val() == 2.25 and "WS_CBPOL:M" in _vint(tmp_path)
+    _run_bulk(tmp_path, monkeypatch, {"M": [DOWN], "D": [D_SAME]}, z)
+    assert val() == 2.5 and "WS_CBPOL:M" not in _vint(tmp_path) and "WS_CBPOL:D" in _vint(tmp_path)
+    _run_bulk(tmp_path, monkeypatch, {"M": [z_body], "D": [D_SAME]}, z)
+    assert val() == 2.25
+
+
+def test_a_stop_between_the_bulk_merge_and_the_sidecar_leaves_no_api_hash(tmp_path, monkeypatch):
+    _store(tmp_path, STORE)
+    z = _bulk_zip(tmp_path, B_LINES)
+    z_body = _body([_line("M", "CA", "2026-04", 2.75), _line("M", "CA", "2026-10", 2.25),
+                    _line("M", "US", "2026-04", 4.375), _line("M", "US", "2026-10", 4.125)])
+    _run_bulk(tmp_path, monkeypatch, {"M": [z_body], "D": [D_SAME]}, z)
+    real = B.merge.merge_and_write
+
+    def stopped(*a, **k):
+        real(*a, **k)
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(B.merge, "merge_and_write", stopped)
+    with pytest.raises(KeyboardInterrupt):
+        _run_bulk(tmp_path, monkeypatch, {"M": [DOWN], "D": [D_SAME]}, z)
+    monkeypatch.setattr(B.merge, "merge_and_write", real)
+    assert "WS_CBPOL:M" not in _vint(tmp_path)
+    _run_bulk(tmp_path, monkeypatch, {"M": [z_body], "D": [D_SAME]}, z)
+    assert ("M.CA", dt.date(2026, 10, 1), 2.25) in _rows(tmp_path)
+
+
+def test_a_bulk_file_that_stopped_moving_is_said(tmp_path, monkeypatch):
+    _store(tmp_path, STORE)
+    res, _, _ = _run_bulk(tmp_path, monkeypatch, {"M": [DOWN], "D": [DOWN]}, _bulk_zip(tmp_path, B_LINES), stale_days=14)
+    assert res.status == "partial" and "the bulk file ends 2026-05-26" in res.error, res
+    assert set(res.changed_keys) == {"WS_CBPOL:CA", "WS_CBPOL:US"}, "it is said, and the slices still merge"
+
+
+def test_no_time_left_never_starts_the_download(tmp_path, monkeypatch):
+    _store(tmp_path, STORE)
+
+    class Late(B.Deadline):
+        """Time for the first question, none after the API failed."""
+        n = 0
+
+        def spent(self):
+            self.n += 1
+            return self.n > 1
+
+    tallies = []
+
+    class Seen(B.Tally):
+        def __init__(self):
+            super().__init__()
+            tallies.append(self)
+
+    monkeypatch.setattr(B, "Deadline", Late)
+    monkeypatch.setattr(B, "Tally", Seen)
+    try:
+        res, _, asked = _run_bulk(tmp_path, monkeypatch, {"M": [DOWN], "D": [DOWN]}, _bulk_zip(tmp_path, B_LINES))
+        text = str(res.error)
+    except Exception as e:                                   # noqa: BLE001 - finalize may raise a transient
+        text, asked = str(e), []
+    assert asked == [] and "no time left for the bulk file" in text, text
+    (t,) = tallies                       # the API failure is a failure; the file that was not asked is a deferral (R303)
+    assert "WS_CBPOL: bulk file not asked, budget spent" in t.deferred_ids, t.deferred_ids
+    assert len(t.transient_ids) == 1 and t.transient_ids[0].startswith("WS_CBPOL:M: API "), t.transient_ids
+
+
+def test_lines_of_the_real_file_read_as_the_api_writes_them(tmp_path, monkeypatch):
+    """Copied from WS_CBPOL_csv_flat.csv of 2026-12-22 (long texts shortened): each FREQ, a NaN, a quoted text."""
+    p = "dataflow,BIS:WS_CBPOL(1.0): Central bank policy rates,I,"
+    u = ",368: Per cent per year,0: Units,,"
+    lines = [
+        p + 'D: Daily,BR: Brazil,1986-06-04,17.8' + u + '"From 5 Mar 1999 onwards Central Bank target, money market (SELIC) '
+        'overnight rate; from 1 Jul 1996 to 4 Mar 1999: Central Bank official rediscount rate.",4: Four,Central Bank of Brazil,'
+        '"from Mar 1999 onwards, the TARGET", Central bank policy rates - Brazil - Daily - End of period,A: Normal value,F: Free,',
+        p + "M: Monthly,HR: Croatia,2022-12,NaN" + u + "From 1 Jan 2023 onwards: the series is discontinued.,4: Four,"
+        "Croatian National Bank,, Central bank policy rates - Croatia - Monthly - End of period,"
+        "M: Missing value; data cannot exist,F: Free,",
+        p + "M: Monthly,US: United States,2026-11,3.875" + u + "mid-point of the Federal Reserve target rate.,4: Four,"
+        "US Federal Reserve System,, Central bank policy rates - United States - Monthly - End of period,A: Normal value,F: Free,"]
+    real_hdr = ("STRUCTURE,STRUCTURE_ID,ACTION,FREQ:Frequency,REF_AREA:Reference area,TIME_PERIOD:Time period or range,"
+                "OBS_VALUE:Observation Value,UNIT_MEASURE:Unit of measure,UNIT_MULT:Unit Multiplier,TIME_FORMAT:Time Format,"
+                "COMPILATION:Compilation,DECIMALS:Decimals,SOURCE_REF:Publication Source,"
+                "SUPP_INFO_BREAKS:Supplemental information and breaks,TITLE:Title,OBS_STATUS:Observation Status,"
+                "OBS_CONF:Observation confidentiality,OBS_PRE_BREAK:Pre-Break Observation")
+    monkeypatch.setitem(globals(), "BULK_HDR", real_hdr)
+    z = _bulk_zip(tmp_path, lines)
+    monkeypatch.setattr(B, "_download", lambda sess, url, dest: shutil.copyfile(z, dest))
+    got = B._bulk_slices(None, "WS_CBPOL")
+    hdr = "STRUCTURE,STRUCTURE_ID,ACTION,FREQ,REF_AREA,TIME_PERIOD,OBS_VALUE\n"
+    pre = "dataflow,BIS:WS_CBPOL(1.0),I,"
+    assert {k: v.decode() for k, v in got.items()} == {
+        "D": hdr + pre + "D,BR,1986-06-04,17.8\n",
+        "M": hdr + pre + "M,HR,2022-12,NaN\n" + pre + "M,US,2026-11,3.875\n"}
+
+
+def test_a_new_dsd_version_in_the_bulk_file_is_refused(tmp_path, monkeypatch):
+    _store(tmp_path, STORE)
+    z = _bulk_zip(tmp_path, [x.replace("(1.0)", "(2.0)") for x in B_LINES])
+    with pytest.raises(B.DefinitiveError) as ei:              # structural, and nothing served changed
+        _run_bulk(tmp_path, monkeypatch, {"M": [DOWN], "D": [D_NEW]}, z)
+    assert "WS_CBPOL:M: bulk file" in str(ei.value) and "WS_CBPOL:M@bulk" not in _vint(tmp_path), ei.value
 
 
 # ---- the fix ----------------------------------------------------------------------------------------
@@ -340,8 +571,8 @@ def test_a_body_that_differs_between_two_fetches_never_merges(tmp_path, monkeypa
 def test_a_failed_daily_slice_never_blocks_the_served_monthly_one(tmp_path, monkeypatch):
     """C3: D serves no catalogue id; its failure must not hold back M."""
     _store(tmp_path, STORE)
-    res, _ = _run(tmp_path, monkeypatch, {"M": [M_NEW], "D": [ConnectionError("reset")]})
-    assert res.status == "partial" and "WS_CBPOL:D" in res.error, res
+    res, _, asked = _run_bulk(tmp_path, monkeypatch, {"M": [M_NEW], "D": [ConnectionError("reset")]}, None)
+    assert res.status == "partial" and "WS_CBPOL:D" in res.error and len(asked) == 1, res
     assert set(res.changed_keys) == {"WS_CBPOL:CA", "WS_CBPOL:US"}
     v = _vint(tmp_path)
     assert "WS_CBPOL:M" in v and "WS_CBPOL:D" not in v

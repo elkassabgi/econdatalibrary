@@ -32,6 +32,7 @@ from ... import config, blob, merge
 from ...errors import TransientError, DefinitiveError
 from ..base import Result
 from ._common import CURSOR_CAP, Tally, finalize, merge_cursor_map
+from ._state_file import load_state
 from jobs import ingest_un_wpp as ig   # reuse FILES + THE csv parser / key builder
 
 SOURCE = "un_wpp"
@@ -42,13 +43,7 @@ _TRANSIENT_HTTP = (429, 500, 502, 503, 504)
 
 
 def _load_sidecar(out_dir) -> dict:
-    raw = blob.read_bytes(os.path.join(out_dir, SIDECAR))
-    if not raw:
-        return {}
-    try:
-        return json.loads(raw.decode("utf-8"))
-    except (ValueError, UnicodeDecodeError):
-        return {}
+    return load_state(out_dir, SIDECAR, SOURCE)
 
 
 def _save_sidecar(out_dir, data) -> None:
@@ -178,7 +173,7 @@ def update(unit, since) -> Result:
             "value": pa.array(vals, pa.float64()),
         })
         try:
-            n, md = merge.merge_and_write(path, tbl, mode="merge", dedup_keys=DEDUP)
+            n, md = merge.merge_and_write(path, tbl, mode="merge", whole=True, dedup_keys=DEDUP)
         except DefinitiveError as e:
             tally.transient_unit(f"{label}: merge refused over {before:,} stored — "
                                  f"{str(e)[:110]}")

@@ -131,7 +131,17 @@ def _fresh_module_state():
 
 # Every child process these tests start carries this argument, so a test that died early cannot leave one behind
 # (R2236: a stopped job's process tree is listed and stopped, never assumed gone).
-CHILD_MARK = "b3-selfhost-lane-test-child"
+# The mark names the test process that started the child. With one mark for all, two copies of this file on one computer
+# stopped each other's children (2026-12-24: exit code 15 in T10, a broken pipe in C2, on an unchanged main too).
+_CHILD = "statcan-lane-test-child-of-"
+CHILD_MARK = f"{_CHILD}{os.getpid()}"
+
+
+def _is_left_over(cmdline) -> bool:
+    """A child of this process, or of a test process that is gone."""
+    import psutil
+    of = [a[len(_CHILD):] for a in cmdline or [] if a.startswith(_CHILD)]
+    return any(pid == str(os.getpid()) or (pid.isdigit() and not psutil.pid_exists(int(pid))) for pid in of)
 
 
 @pytest.fixture(autouse=True)
@@ -140,11 +150,23 @@ def _reap_children():
     import psutil
     for p in psutil.process_iter(["pid", "cmdline"]):
         try:
-            if CHILD_MARK in " ".join(p.info.get("cmdline") or []):
+            if _is_left_over(p.info.get("cmdline")):
                 p.kill()
                 p.wait(timeout=10)
         except (psutil.Error, OSError):
             pass
+
+
+def test_the_children_of_another_running_test_process_are_left_alone(monkeypatch):
+    import psutil
+    gone = max(psutil.pids()) + 4_000_000
+    assert _is_left_over(["python", "-c", "x", CHILD_MARK]) and _is_left_over(["python", f"{_CHILD}{gone}"])
+    assert not _is_left_over(["python", f"{_CHILD}{os.getppid()}"]), "that process runs: the child is its own"
+    assert not _is_left_over(["python", "-m", "jobs.statcan_selfhost_lane"]) and not _is_left_over(None)
+    assert "b3-selfhost-lane-test-child" not in CHILD_MARK, "an older checkout stops every process with this mark"
+    monkeypatch.setattr(psutil, "pid_exists", lambda pid: True)
+    assert not _is_left_over(["python", f"{CHILD_MARK}1"]), "a running process whose id begins with ours"
+    assert _is_left_over(["python", CHILD_MARK])
 
 
 class _NoR2:
@@ -697,6 +719,7 @@ def test_T13b_publish_carries_the_lane_verdict_none_before_t0_the_verdict_after(
     monkeypatch.setattr(gh, "_emptiness_verdict", lambda: {"ran": True, "fetch_without_write": 0, "unreadable": 0})
     monkeypatch.setattr(gh, "_sec_edgar_problem", lambda rec, now: None)
     monkeypatch.setattr(gh, "_launcher_watchdog_beat", lambda now=None: {})   # never the machine's real folder
+    monkeypatch.setattr(gh, "_catalogue_swap_beat", lambda: None)             # never this machine's real router
     monkeypatch.setattr(gh, "_lane_expected", lambda: True)
     monkeypatch.setattr(gh, "LANE_PROGRESS_LOCAL", str(tmp_path / "logs" / "statcan_lane.progress.json"))
     sent = {}
@@ -748,9 +771,16 @@ def test_T14_check_url_fails_a_red_lane_and_t0_ready_requires_the_field(monkeypa
         assert gh.check_url(url, 45) == 0, "selfhost-watch: a note, the workflow is unchanged"
         assert "UNMONITORED" in capsys.readouterr().out
         assert gh.check_url(url, 45, require_statcan=True) == 1, "t0_ready: red"
+    # t0_ready asks for the field, and for each other one: the arguments of its one call, not the text of the call
     import t0_ready as T
-    src = open(T.__file__, encoding="utf-8").read()
-    assert "functools.partial(guard_heartbeat.check_url, require_sec_edgar=True, require_statcan=True)" in src
+    fn = next(n for n in ast.parse(open(T.__file__, encoding="utf-8").read()).body
+              if isinstance(n, ast.FunctionDef) and n.name == "heartbeat_reader")
+    calls = [n.value for n in ast.walk(fn) if isinstance(n, ast.Assign) and ast.unparse(n.targets[0]) == "check"]
+    assert len(calls) == 1 and ast.unparse(calls[0].func) == "functools.partial"
+    assert [ast.unparse(a) for a in calls[0].args] == ["guard_heartbeat.check_url"]
+    asked = {k.arg: ast.unparse(k.value) for k in calls[0].keywords}
+    for name in ("require_sec_edgar", "require_statcan", "require_desktop_pass", "require_daily_gate", "require_catalogue_swap"):
+        assert asked.get(name) == "True", name
 
 
 # --------------------------------------------------------------------------- #
@@ -817,7 +847,7 @@ def test_T18_the_post_t0_copy_differs_from_the_pre_t0_copy_in_the_statcan_entry_
     assert NL.GUARD_JOB == "statcan_selfhost"
 
 
-@pytest.mark.parametrize("path", [PRE_COPY, POST_COPY])
+@pytest.mark.parametrize("path", [PRE_COPY, POST_COPY], ids=os.path.basename)
 def test_T18b_no_job_name_or_match_can_be_confused_with_another(path):
     """The guard matches '*<match>*' over command lines, globs guard_<n>_*.log for the stall check and reads
     <n>.PAUSED / <n>.DONE: no entry's match may hit another entry's script, and no name may be another's prefix."""
@@ -1033,10 +1063,15 @@ def test_C2_the_grid_is_the_top_of_the_utc_hour_strictly_after_now():
 # --------------------------------------------------------------------------- #
 # design review C4 - only "held elsewhere" waits; a lock that cannot be judged is BLOCKED
 # --------------------------------------------------------------------------- #
-@pytest.mark.parametrize("case", ["oserror_on_the_lock_file", "refused_recovery"])
+@pytest.mark.parametrize("case", ["oserror_on_the_lock_file", "refused_recovery", "not_the_live_checkout"])
 def test_C4_a_lock_that_cannot_be_judged_is_blocked_red_and_the_process_stays(t0, tmp_path, monkeypatch, case):
     _net(monkeypatch)
-    if case == "oserror_on_the_lock_file":
+    if case == "not_the_live_checkout":                            # a refusal of the lock that no wait can end
+        def refuse_the_lock():
+            raise NL.cutover.NotLiveCheckout("refused: only the live checkout may")
+        monkeypatch.setattr(catalog_path, "writer_lock", refuse_the_lock)
+        want = "only the live checkout may"
+    elif case == "oserror_on_the_lock_file":
         (tmp_path / "a_file").write_text("x")                      # the lock's folder is a FILE: makedirs/open raise
         monkeypatch.setattr(catalog_path, "LOCK_PATH", str(tmp_path / "a_file" / "writer.lock"))
         want = "could not be taken"
@@ -1849,17 +1884,24 @@ STATCAN_REGION_WRITERS = {
     "tools/statcan_new_cubes.py": ("lock", "takes the region lock; refuses after T0 (B15)"),
     "tools/statcan_lift_quarantine.py": ("refuses", "refuses after T0 (B15: no post-T0 quarantine lift)"),
     "tools/repull_file.py": ("refuses", "refuses statcan after T0 (C7)"),
+    "tools/selfhost/guarded_pull.py": ("refuses", "refuses statcan in build and in pull (OWN_WRITERS); refuses all after T0"),
     "tools/mirror_sync.py": ("refuses", "refuses after the flag (S5 only)"),
     "tools/audit_statcan_upstream.py": ("refuses", "a reader; its R2 path refuses after T0"),
     "tools/catalog_statcan_tables.py": ("refuses", "writes the catalogue, never the store; refuses its cloud steps after T0"),
     "tools/series_census.py": ("refuses", "writes _aqueduct/stats.json, never statcan's region"),
     "tools/refresh_served_facts.py": ("refuses", "writes site facts, never statcan's region"),
+    "tools/publish_ilostat_split_map.py": ("refuses", "sends the split map to R2, never writes the local store; "
+                                                      "refuses after T0"),
     "updater/orchestrate.py": ("refuses", "served_by: lane keeps its CSV phase and retry drain off statcan"),
     "catalog/gen_site.py": ("elsewhere", "writes catalog/site pages"),
     "tools/guard_heartbeat.py": ("elsewhere", "writes the beat key and its own status"),
     "updater/blob.py": ("elsewhere", "the chokepoint itself"),
     "updater/merge.py": ("elsewhere", "the chokepoint itself"),
     "updater/writer_lock.py": ("elsewhere", "writes lock files only"),
+    "core/catalog_path.py": ("elsewhere", "names the lane in a comment; removes only its own waiting marker (<lock>.want)"),
+    "updater/run.py": ("elsewhere", "names the lane in a comment; its own writes are state.db, that file's backup and "
+                                    "logs/catalogue_count.last.json; the store is written by orchestrate only (above)"),
+    "updater/unrecorded.py": ("elsewhere", "writes notes under _aqueduct/unrecorded only, and none for statcan (OWN_MARK)"),
     "updater/strategies/fetchers/statcan.py": ("elsewhere", "the reporter writes nothing to the store"),
     "updater/strategies/fetchers/_giant.py": ("elsewhere", "giant flows of their own sources"),
     "updater/strategies/fetchers/abs.py": ("elsewhere", "abs's store"),
@@ -1872,6 +1914,25 @@ STATCAN_REGION_WRITERS = {
                                               "pre-T0 plain F: copy; never statcan's store (pinned by tests/"
                                               "test_reconcile_catalogue.py::test_t19_reconcile_is_elsewhere_in_the_"
                                               "statcan_inventory)"),
+    "tools/bls_count.py": ("elsewhere", "reads bls's store; writes only its two count files under --out"),
+    "tools/selfhost/swap.py": ("elsewhere", "names the lane in a comment and reads the removal log of licence_targets; "
+                               "writes only its --work folder, the router's state file, its own waiting marker "
+                               "(<lock>.want) and the --count-rows file; the catalogue is opened read-only"),
+    "tools/selfhost/backup_restore.py": ("elsewhere", "only READS statcan's store (its lane files, and its parquets on "
+                                         "request); a backup folder, a restore target or a proof's work folder in any "
+                                         "live place is refused before a write, and a restore needs an empty folder "
+                                         "(pinned by tests/test_selfhost_backup_restore.py::test_no_write_reaches_"
+                                         "the_live_statcan_store); in a live place it writes its own waiting marker "
+                                         "(<lock>.want) and takes the writer lock, which may roll back a hot "
+                                         "journal of the catalogue"),
+    "tools/selfhost/sidecar_copy.py": ("elsewhere", "T0 B19: compares the three lane files and never copies them; its "
+                                       "copy list refuses every statcan key (pinned by tests/test_sidecar_copy.py)"),
+    "tools/selfhost/ahead_list.py": ("elsewhere", "T0 B20: reads both sides; it writes only its lists in --out, which "
+                                      "must be outside the store"),
+    "tools/selfhost/take_r2.py": ("refuses", "T0 o7: it DOES replace statcan parquets, by a signed list; it refuses while "
+                                  "the lane runs or statcan_writer.lock is there, and after T0"),
+    "tools/selfhost/move_temps.py": ("refuses", "T0 S4/SB3: it DOES move statcan's .tmp and .part files out of the store, "
+                                     "only in the hold with the lane stopped; it refuses after T0"),
     "tools/retire_source.py": ("reserved", "owner-reserved archive-first retirement"),
 }
 _WRITES = re.compile(r"\b(merge_and_write|merge_and_write_bounded|write_table_atomic|commit_local_file|"

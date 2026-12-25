@@ -39,6 +39,8 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, ROOT)
 sys.path.insert(0, os.path.join(ROOT, "clients", "python"))
 
+from core import csv_proof  # noqa: E402
+from core.store_files import is_working_file  # noqa: E402 - never a loader's working file
 from core.derive_csv import _series_csv_bytes                  # noqa: E402
 
 SOURCE = "census"
@@ -157,12 +159,13 @@ def main() -> int:
     ap.add_argument("--skip-existing", action="store_true")
     ap.add_argument("--max-rows", type=int, default=MAX_ROWS_DEFAULT)
     ap.add_argument("--limit", type=int, default=0)
+    csv_proof.add_missing_ok(ap)
     a = ap.parse_args()
     if not a.dry_run and not a.bucket:
         ap.error("--bucket is required unless --dry-run")
 
     files = sorted(f.replace("\\", "/") for f in glob.glob(os.path.join(STORE, "*.parquet"))
-                   if not f.endswith("__series.parquet"))
+                   if not f.endswith("__series.parquet") and not is_working_file(f, STORE))
     if not files:
         raise SystemExit(f"no parquet under {STORE} — refusing to report an empty derive")
     print(f"{len(files)} table(s); splitting any over {a.max_rows:,} rows", flush=True)
@@ -176,6 +179,7 @@ def main() -> int:
         # THE CSV STORE (plan step 1): R2 before T0, the self-hosted blob store after it - never local files
         from updater import blob as _blob, derive as _derive              # noqa: PLC0415
         store = _blob.csv_store(a.bucket)
+        csv_proof.refuse_missing([SOURCE], a.bucket, os.path.dirname(STORE), a.missing_here_ok)
         if a.skip_existing:
             pref = f"{a.prefix}/{urllib.parse.quote(SOURCE + ':', safe='')}"
             existing.update(store.list_keys(pref))

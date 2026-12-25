@@ -11,7 +11,7 @@
 | served to users | yes |
 | catalogued series | 14 |
 | strategy | `extend_by_date` |
-| check cadence | weekly |
+| check cadence | daily |
 | runs where | cloud (GitHub Actions) |
 | refresh cost | medium |
 | store dir | `data/clean_full/treasury/` |

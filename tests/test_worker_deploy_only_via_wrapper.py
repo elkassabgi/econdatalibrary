@@ -641,9 +641,28 @@ def _scan_action_steps(root: str = ROOT):
     return bad, rows, files
 
 
+# Every file GitHub reads steps from, by name. A new or a removed one is a change of this list in the same commit, so the
+# scan below cannot lose a file unseen. (served-receipt.yml was retired with the change of the verifiers; it had no wrangler step.)
+ACTION_FILES = {f".github/workflows/{n}.yml" for n in (
+    "billing-guard", "deploy-site", "hello", "preflight", "sec-edgar-daily", "selfhost-watch", "tests", "updater-daily",
+    "updater-heavy")}
+
+
+def _file_changes(files) -> list:
+    return [f"new, not in ACTION_FILES: {f}" for f in sorted(set(files) - ACTION_FILES)] + \
+           [f"in ACTION_FILES, not found: {f}" for f in sorted(ACTION_FILES - set(files))]
+
+
+def test_a_new_and_a_lost_workflow_file_are_named():
+    files = (ACTION_FILES - {".github/workflows/tests.yml"}) | {".github/workflows/surprise.yaml", "tools/x/action.yml"}
+    assert _file_changes(files) == ["new, not in ACTION_FILES: .github/workflows/surprise.yaml",
+                                    "new, not in ACTION_FILES: tools/x/action.yml",
+                                    "in ACTION_FILES, not found: .github/workflows/tests.yml"]
+
+
 def test_every_wrangler_step_runs_an_allowed_command():
     bad, rows, files = _scan_action_steps()
-    assert len(files) >= 10, files                  # 10 tracked workflows on 899ffc3f5
+    assert not _file_changes(files), _file_changes(files)
     assert not bad, ("a step whose `uses` names a wrangler action must run exactly what an ACTION_STEPS entry "
                      "allows; with no command it runs `wrangler deploy`, which deploys econdl-api without "
                      "GIT_COMMIT (R2038):\n  " + "\n  ".join(bad))

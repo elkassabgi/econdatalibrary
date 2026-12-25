@@ -210,7 +210,7 @@ def test_the_job_waits_for_a_busy_lock_and_keeps_what_an_update_wrote(store, mon
         tries.append(1)
         if len(tries) < 3:
             F.keep_frequencies(str(store), {"8": "S", "9": "T"})          # the update that holds the lock
-            raise cutover.CutoverRefused("another process holds the catalogue writer lock")
+            raise cutover.WriterLockHeld("another process holds the catalogue writer lock")
         return free()
     monkeypatch.setattr(catalog_path, "write_session", busy_twice)
     assert job.keep_stated_frequencies(dry=False) == 0
@@ -226,17 +226,19 @@ def test_the_list_is_read_and_written_while_the_lock_is_held(store, monkeypatch,
     assert after_the_switch == ["live checkout", "asked", "lock", "read_bytes", "write_bytes_atomic", "released"]
 
 
-def test_the_job_gives_up_when_the_lock_stays_busy(store, monkeypatch, after_the_switch):
+@pytest.mark.parametrize("refusal, n", [(cutover.WriterLockHeld, job.LOCK_TRIES), (cutover.NotLiveCheckout, 1)])
+def test_the_job_gives_up_when_the_lock_stays_busy(store, monkeypatch, after_the_switch, refusal, n):
+    """A held lock is tried LOCK_TRIES times. A refusal that no wait can end is raised at the first try."""
     answers(monkeypatch, {"A1": message(("1", "M", {}))})
     tries = []
 
     def busy():
         tries.append(1)
-        raise cutover.CutoverRefused("busy")
+        raise refusal("no")
     monkeypatch.setattr(catalog_path, "write_session", busy)
-    with pytest.raises(cutover.CutoverRefused):
+    with pytest.raises(refusal):
         job.keep_stated_frequencies(dry=False)
-    assert len(tries) == job.LOCK_TRIES and list(store.iterdir()) == []
+    assert len(tries) == n and list(store.iterdir()) == []
 
 
 def test_the_job_refuses_the_old_store_at_the_start(store, monkeypatch, after_the_switch, capsys):

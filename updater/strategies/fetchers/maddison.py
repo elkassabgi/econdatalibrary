@@ -117,7 +117,7 @@ def update(unit, since) -> Result:
         "value": pa.array(vals, pa.float64()),
     })
     before = blob.row_count(path) if blob.exists(path) else 0
-    total, maxd = merge.merge_and_write(path, tbl, mode="merge", dedup_keys=DEDUP)
+    total, maxd = merge.merge_and_write(path, tbl, mode="merge", whole=True, dedup_keys=DEDUP)
     tally.added_unit(max(0, total - before), "mpd2020")
     print(f"[maddison] parsed {len(keys):,} obs / {len(set(keys)):,} series; "
           f"store {before:,} -> {total:,}", flush=True)

@@ -61,7 +61,8 @@ import requests
 from ... import config, blob, merge
 from ...errors import TransientError, DefinitiveError
 from ..base import Result
-from ._common import SWEEP_DAYS, Deadline, RotationCycle, Tally, finalize, sane_since
+from ._table_width import Narrow, Width
+from ._common import SWEEP_DAYS, Deadline, RotationCycle, Tally, finalize, publisher_list, sane_since
 
 import sys
 # The shared value-first PxWeb time-axis resolver lives in this repo's core/ package
@@ -347,21 +348,11 @@ def _post_query(sess, table_id: str, body: dict):
 # catalog + per-table on-disk frontier
 # --------------------------------------------------------------------------- #
 def _load_catalog(out_dir: str):
-    """Reuse the ingester's cached catalog (table list). If absent, fetch it from the
-    flat PxWeb listing exactly as the ingester does."""
-    cat_file = os.path.join(out_dir, "_catalog.json")
-    if os.path.exists(cat_file):
-        try:
-            cat = json.load(open(cat_file, encoding="utf-8"))
-            if isinstance(cat, list) and cat:
-                return [t["id"] for t in cat if "id" in t]
-        except (ValueError, OSError):
-            pass
-    # Fallback: re-discover the table list (same call the ingester makes).
+    """The ids of SURS's flat PxWeb listing of now: one request, on every pass (publisher_list)."""
     sess = _session()
     try:
         r = sess.get(f"{BASE}/", timeout=TIMEOUT)
-    except (requests.Timeout, requests.ConnectionError) as e:
+    except requests.RequestException as e:
         raise TransientError(f"{SOURCE} catalog GET: {e}")
     if r.status_code != 200:
         raise TransientError(f"{SOURCE} catalog GET: HTTP {r.status_code}")
@@ -398,6 +389,9 @@ def _group_path(out_dir: str, grp: str) -> str:
     return os.path.join(out_dir, f"{grp}.parquet")
 
 
+_WIDTH = Width(SOURCE)                      # what each table held in its last full period (_table_width)
+
+
 def _table_max_by_group(path: str) -> dict:
     """Read a group parquet ONCE and return {table_id: max(obs_date)} for every table
     embedded in it. table_id is parsed from series_key 'SI:<table_id>:...'."""
@@ -409,6 +403,7 @@ def _table_max_by_group(path: str) -> dict:
         return out
     sks = t.column("series_key").to_pylist()
     ods = t.column("obs_date").to_pylist()
+    last: dict[str, dt.date] = {}
     for sk, od in zip(sks, ods):
         if od is None or not sk:
             continue
@@ -419,6 +414,9 @@ def _table_max_by_group(path: str) -> dict:
         prev = out.get(tid)
         if prev is None or od > prev:
             out[tid] = od
+        if (sk not in last or od > last[sk]) and _sane(od):
+            last[sk] = od
+    _WIDTH.read(last, lambda k: k.split(":")[1], out)
     return out
 
 
@@ -553,7 +551,8 @@ def update(unit, since) -> Result:
     out_dir = _out_dir()
     os.makedirs(out_dir, exist_ok=True)
 
-    table_ids = _load_catalog(out_dir)
+    tally = Tally()
+    table_ids = publisher_list(out_dir, lambda: _load_catalog(out_dir), tally, SOURCE)
     if not table_ids:
         raise DefinitiveError(f"{SOURCE}: empty table catalog")
 
@@ -573,8 +572,8 @@ def update(unit, since) -> Result:
     by_group: dict = defaultdict(list)
     for tid in table_ids:
         by_group[_group_of(tid)].append(tid)
-    # WHAT WE HOLD IS ASKED TOO, not only what SURS lists (2026-12-23). On a cloud runner there is no _catalog.json,
-    # so the list is SURS's own of today: a table that left it was never asked and stood still in silence. Here a
+    # WHAT WE HOLD IS ASKED TOO, not only what SURS lists (2026-12-23). The list is
+    # SURS's own of today: a table that left it was never asked and stood still in silence. Here a
     # group that left the list with all its tables; in the loop, the single tables.
     subset = bool(only or limit)                 # the live test's small run asks what it was told, no more
     if not subset:
@@ -582,7 +581,6 @@ def update(unit, since) -> Result:
             by_group.setdefault(name[:-len(".parquet")], [])
 
     sess = _session()
-    tally = Tally()
     cursors: dict = {}        # table_id -> max obs_date written/known (ISO str)
     changed: dict = {}        # 'SI:<table_id>' -> max changed obs_date, MERGE-measured (see the return)
     total_rows = 0
@@ -650,12 +648,13 @@ def update(unit, since) -> Result:
     # finalize: real status, real cursors, and the same offset write that already happens.
     budget_min = float(os.environ.get("STAT_SLOVENIA_BUDGET_MIN", "40"))
     _dl = Deadline(minutes=budget_min)
+    _WIDTH.deadline = _dl
     # `ok` = EVERY group worked since the last ok (RotationCycle, 2026-09-23). The budget stop
     # booked nothing, so a pass that stopped part-way (CI 09-12: "stopping cleanly after 75 of 146
     # group(s)", 71 left; 09-19: after 102, 44 left) would read ok and wait its cadence - hidden
     # until now only because two
     # mis-flagged tables kept the source partial (review AR-125; NUMBERS budget-stop survey).
-    cycle = RotationCycle(out_dir, _groups, sweep_days=SWEEP_DAYS)
+    cycle = RotationCycle(out_dir, _groups, sweep_days=SWEEP_DAYS, old_list=tally.old_list)
 
     for _gi, grp in enumerate(_groups, 1):
         path = _group_path(out_dir, grp)
@@ -816,9 +815,21 @@ def update(unit, since) -> Result:
                 tally.empty_unit()
                 continue
 
-            body = {"query": query_vars, "response": {"format": "json-stat2"}}
+            meta_time_code = _meta_time_code(variables, tid_clean)   # TIME_AXIS_OVERRIDE applies
+
+            def _part(q, _tid=tid, _pref=f"SI:{tid_clean}", _mtc=meta_time_code):
+                got = _post_query(sess, _tid, {"query": q, "response": {"format": "json-stat2"}})
+                time.sleep(RATE)
+                return None if got is None else _parse_jsonstat2(got, _pref, _mtc)
+
             try:
-                resp = _post_query(sess, tid, body)
+                query_vars, *parts = _WIDTH.plan(tid_clean, query_vars, variables,
+                                                 _time_var(variables, tid_clean)[0], _parse_date, MAX_CELLS)
+                resp = _post_query(sess, tid, {"query": query_vars, "response": {"format": "json-stat2"}})
+                part_rows = _WIDTH.more(tid_clean, parts, _part) if resp is not None else []
+            except Narrow as e:
+                e.book(tally)
+                continue
             except TransientError as e:
                 tally.transient_unit(f"{tid}: data POST failed — {str(e)[:150]}")
                 time.sleep(RATE)
@@ -826,6 +837,9 @@ def update(unit, since) -> Result:
             time.sleep(RATE)
 
             if resp is None:
+                if no := _WIDTH.refused(tid_clean):
+                    no.book(tally)
+                    continue
                 # 400/403 for periods that the table's own metadata lists. For a table that we
                 # hold these are new periods that we did not get, so it is not "current".
                 if _stem(tid) in held:
@@ -838,8 +852,11 @@ def update(unit, since) -> Result:
             prefix = f"SI:{tid_clean}"
             # Thread the AUTHORITATIVE PxWeb `time: true` flag so the parser's shared
             # resolver locks onto the same axis the query tailed; None -> value-first.
-            meta_time_code = _meta_time_code(variables, tid_clean)   # TIME_AXIS_OVERRIDE applies
-            rows = _parse_jsonstat2(resp, prefix, meta_time_code)
+            rows = _parse_jsonstat2(resp, prefix, meta_time_code) + part_rows
+            _WIDTH.book(tally, tid_clean)
+            if why := _pxweb.time_in_key(rows, tid_clean, meta_time_code):
+                tally.transient_unit(why)
+                continue
 
             if not rows:
                 # FIRST: is this even a time series? SURS publishes census CROSS-TABULATIONS
@@ -870,6 +887,12 @@ def update(unit, since) -> Result:
                     tally.structural_unit(f"{tid_clean}: non-empty body parsed 0 rows")
                 else:
                     current += 1
+                continue
+
+            try:
+                rows += _WIDTH.older(tid_clean, rows, _part)
+            except Narrow as e:
+                e.book(tally)
                 continue
 
             n_added = 0

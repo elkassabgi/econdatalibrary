@@ -27,6 +27,7 @@ from ... import config, blob, merge
 from ...errors import TransientError, DefinitiveError
 from ..base import Result
 from ._common import Tally, _max_by_key, finalize, revision_since
+from ._whole import WholeRecord
 
 SOURCE = "riksbank"
 BASE = "https://api.riksbank.se/swea/v1"
@@ -35,6 +36,10 @@ PARQUET = "riksbank.parquet"
 DEDUP = ("series_key", "obs_date")
 RATE = 3.0          # Riksbank rate-limits aggressively; keep the ingester's proven spacing
 EARLIEST = "1990-01-01"
+# THE WHOLE HISTORY OF A SERIES, AT A FIXED RHYTHM (2026-12-24). The first load read the value 0 as "no value": 660 days of
+# the policy rate were missing, and no request for the newest days brings them. The bank gives no date of a correction.
+WHOLE_DAYS = 180
+WHOLE_PER_PASS = 20     # 117 series = 6 daily passes; more would meet the bank's speed limit
 
 
 def _get_json(sess, url, tries=6):
@@ -156,10 +161,16 @@ def update(unit, since) -> Result:
         raise TransientError("riksbank: empty/invalid series catalog")
 
     tally = Tally()
+    whole, came_whole = WholeRecord(out_dir, WHOLE_DAYS), []
+    if whole.fault:
+        tally.transient_unit(whole.fault)
+    now_whole = whole.take([s["seriesId"] for s in catalog if s.get("seriesId") and f"RIKSBANK:{s['seriesId']}" in stored],
+                           WHOLE_PER_PASS)
     cursors: dict[str, str] = {}
     keys, dates, vals = [], [], []
     maxd: dt.date | None = None
 
+    asked_empty = 0
     for s in catalog:
         sid = s.get("seriesId")
         if not sid:
@@ -168,25 +179,36 @@ def update(unit, since) -> Result:
         smax = stored.get(sk)
         cat_max = _pdate(s.get("observationMaxDate"))
         # freshness pre-filter: catalog says no new data past our frontier -> skip the request
-        if smax is not None and cat_max is not None and cat_max <= smax:
+        ask_whole = sid in now_whole
+        if not ask_whole and smax is not None and cat_max is not None and cat_max <= smax:
             tally.empty_unit()
             continue
-        frm = revision_since(smax, unit).isoformat() if smax else (s.get("observationMinDate") or EARLIEST)
+        frm = (revision_since(smax, unit).isoformat() if smax and not ask_whole
+               else (s.get("observationMinDate") or EARLIEST))
         to = s.get("observationMaxDate") or dt.date.today().isoformat()
         try:
             rows = _fetch_obs(sess, sid, frm, to)
         except TransientError:
-            tally.transient_unit()
+            tally.transient_unit(sid)
             continue
         if not rows:
-            tally.empty_unit()
+            if ask_whole:
+                tally.transient_unit(f"{sid}: the whole series was asked and nothing came")
+            else:
+                tally.empty_unit()
+                asked_empty += smax is not None      # the catalogue says newer data, or we look back over stored days
             continue
         smd = None
         for d, v in rows:
             keys.append(sk); dates.append(d); vals.append(v)
             if smd is None or d > smd:
                 smd = d
-        tally.added_unit(len(rows))
+        if smax is None or (ask_whole and smd >= smax):
+            came_whole.append(sid)
+        if ask_whole and smd < smax:
+            tally.transient_unit(f"{sid}: the whole series ends on {smd}, ours on {smax}")
+        else:
+            tally.added_unit(len(rows))
         if smd:
             cursors[sk] = smd.isoformat()
             if maxd is None or smd > maxd:
@@ -198,10 +220,15 @@ def update(unit, since) -> Result:
             "obs_date": pa.array(dates, pa.date32()),
             "value": pa.array(vals, pa.float64()),
         })
+        before = blob.row_count(path)
         n, md = merge.merge_and_write(path, tbl, mode="merge", dedup_keys=DEDUP)
+        tally.added = max(0, n - before)        # a whole answer holds mostly rows that we have
+        whole.book(came_whole)
         total = n
     else:
         total = blob.row_count(path) if blob.exists(path) else 0
+        if asked_empty and not tally.transient:
+            tally.answered_empty(f"all {asked_empty} stored series asked", total)
 
     last_obs = maxd.isoformat() if maxd else (since or None)
     return finalize(tally, total, last_obs, source=SOURCE, series_cursors=cursors,

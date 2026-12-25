@@ -22,10 +22,11 @@ source's parquet in data/clean_full/<source>/ has an obs_date column keyed by se
 Read-only over the parquet; the ONLY write is an UPDATE of start_date/end_date on rows where
 both are currently NULL. Never touches a series that already has dates.
 
+A row without a value is no observation: it gives no date. A series without any number keeps NULL dates (core/no_values.py).
+
 Usage:  python backfill_coverage.py <source> [--apply]
 Without --apply it reports what it would change and writes nothing.
 """
-import glob
 import os
 import sqlite3
 import sys
@@ -36,6 +37,7 @@ import pyarrow.parquet as pq
 _ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if _ROOT not in sys.path:                                  # run as a script, core/ is on the path
     sys.path.insert(0, _ROOT)
+from core.store_files import data_files  # noqa: E402
 from core import catalog_path  # noqa: E402 - the one catalogue resolver (plan step 1)
 
 REPO = r"E:\research\econfindatalibrary"
@@ -43,8 +45,7 @@ REPO = r"E:\research\econfindatalibrary"
 
 def scan(source):
     """{series_key: (min_iso, max_iso)} over every parquet file for this source."""
-    files = sorted(glob.glob(os.path.join(REPO, "data", "clean_full", source, "**", "*.parquet"),
-                             recursive=True))
+    files = data_files(os.path.join(REPO, "data", "clean_full", source))
     if not files:
         return None, 0
     # The key column is NOT always "series_key": insee_bdm calls it "idbank", and assuming
@@ -63,7 +64,10 @@ def scan(source):
         kc = key_col(f)
         if kc is None:
             continue
-        t = pq.read_table(f, columns=[kc, "obs_date"])
+        has_value = "value" in pq.read_schema(f).names
+        t = pq.read_table(f, columns=[kc, "obs_date"] + ["value"] * has_value)
+        if has_value:
+            t = t.filter(t.column("value").is_valid())
         keys = t.column(kc).to_pylist()
         dates = t.column("obs_date").to_pylist()
         for k, d in zip(keys, dates):

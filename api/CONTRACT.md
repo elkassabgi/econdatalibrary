@@ -48,6 +48,11 @@ Query params:
   never a silently unfiltered 200).
 
 Status contract: **200** with ≥1 row; **404** `{"error":"not_found",...}` if the id is not in the catalog;
+**410** `{"error":"id_replaced","series_id":...,"detail":...,"new_ids":[...]}` on `.csv` and `metadata.json` for a retired id
+of a source with a rule in `api/worker/src/replacedIds.ts` that is switched on, when the id is out of the catalog and its new
+ids are in it. `new_ids` has all of them; `obs_date` is added when the old id was one date of the new series. There is no
+redirect: the new series is not the same set of rows. A bundle that names the id lists it under `econdl:unresolved` with a
+reason starting `id_replaced:`;
 **404** `{"error":"no_published_values","series_id":...,"detail":...}` if the publisher shows no number for any
 period of the series (`"BEA withholds all values of this series"` or `"BEA shows no number for this series"`; a
 retry changes nothing; `metadata.json` still answers 200, with that sentence in `no_published_values` and `null` for
@@ -57,7 +62,9 @@ starting `no_published_values:`);
 resolver yet (loud, actionable); **502** `{"error":"resolver_empty",...}` if the id
 resolves to a file but zero rows (refuse to emit an empty series silently); **502**
 `{"error":"data_unavailable",...}` if the stored object does not start with the contract
-header (malformed at rest: refused, never served as data). The R2 ETag is attached only to
+header (malformed at rest: refused, never served as data), or if the stored rows of the series cannot be served as they
+are: a bls file without the column `period` (its annual averages cannot be told from its points), or two values of one
+series on one date. The R2 ETag is attached only to
 `?raw=1` downloads of the WHOLE object (no window, no projection).
 
 **Wide sources (fhfa, census, wikidata, treasury).** These are stored with their OWN columns
@@ -89,6 +96,22 @@ metadata `date-rule`), every 200 CSV answer carries it as `x-econdl-date-rule: Y
 optional small letter, for example `2026-12-23b`. No header means that the version is not known; it
 does not mean that the dates are wrong. A value of another form is not sent. An error answer never
 carries it.
+
+**A table in one file for each year.** A table above 100 million rows is given in files by year (api/worker/src/yearFiles.ts).
+Its id does not change; `metadata.json` has `csv_url: null`, `rows`, `files_note`, `files_version` and `files`: one entry for each file,
+with `year` (`"none"` = rows without a date), `month` or `piece` when a year is in more than one file, `version`, `rows`, `bytes` (packed),
+`sha256` (of the CSV text that `raw=1` gives), the first and last date, and `csv_url`. A search row has the mark in `data_mark`; a bundle lists
+all files in `path` and says in `econdl:files_by_year` which are of one table.
+- `year=2024` (with `month=03` or `piece=2` when the list says so) gives that file. `v=<version>` gives one version of it, so that the files of one
+  list fit together during an update; **410** `file_replaced` when that version is gone. The cut of a `piece` can move from one version to the next.
+- Without `year`: **400** `table_in_years` with the text and `years_url`. Never a part of the table, and never a list with status 200.
+- `from`/`to`: answered when the dates are in one file; else **400** `table_in_years`. A year without rows: **404** `year_not_found`.
+- Each file says that it is a part: the header `x-econdl-part`, and a file name with the year (`content-disposition`, for example
+  `scb_HA_Big_1__2024.csv`). A small file has a line `Part:` in its head too. A file of 256 KiB (packed) or more goes out without a head,
+  so there, and with `raw=1`, only the header and the file name say it.
+- These refusals carry `cache-control: no-store`, because the form of a table can change.
+- When the list can not be read, `metadata.json` answers **502** `data_unavailable` with its other fields. It is never a 200 without the files.
+- For a table with one file `year=2024` is the same as `from=2024-01-01&to=2024-12-31`; `month`, `piece` and `v` are **400** there.
 
 **Completeness line (mandatory since 2026-09-02).** A CSV response that carries NO
 `content-length` (the server inflated a stored object at or above 256 KiB for a `from`/`to`/`geo`
@@ -183,8 +206,12 @@ citation were served unauthenticated for any row present in the catalogue, while
 route — `/v1/sources`, `/v1/catalog?source=`, `.csv` — refused. The same sweep closed
 `/v1/last-updates`, which listed gated sources with their cadence and freshness, and stopped
 `/v1/bundle` enumerating series-level carve-outs into its manifest.
+For `etr` the worker adds its edition note (`etrNote`, src/seriesHeader.ts) to `description_key`; the dev shim does not.
 `description_key` / `description_processing` / `citation_*` come from the series-tier
-metadata pass (Task #5); fields absent until populated are omitted, never faked.
+metadata pass (Task #5); fields absent until populated are omitted, never faked. One exception since 2026-12-24:
+when a row has no citation, `citation_short` and `citation_long` are the source's own texts in
+`configs/series_metadata.yaml`, else they are made from the name and the homepage of the source, both as
+`core/build_series_metadata.py` does it. The head of the CSV gives the same text in `Cite as`.
 
 **`data_warning`** (since 2026-12-23): while the data of a source have a known fault, `metadata.json` and each
 `/v1/catalog` row of that source carry this string, as do its entry in `/v1/sources` and its `econdl:provenance` in a bundle manifest
@@ -227,7 +254,10 @@ Without `source=` there is NO LIKE fallback (since 2026-11-09; it read the whole
 no-match query). Instead, in order: an id-shaped `q` (`<source>:<id prefix>`) is a primary-key
 range lookup in that source; a malformed FTS expression is retried as plain quoted terms; a bare
 native code (`CUUR0000SA0`) is matched as an exact id in every served source (as typed and
-upper-cased); and a last word of 3+ characters is retried as an FTS prefix (`"emplo"*`), together with each word in singular and plural (`house prices`). A
+upper-cased); and a last word of 3+ characters is retried as an FTS prefix (`"emplo"*`), together with each word in singular and plural (`house prices`). A BLS series id that has no
+row of its own (with or without `bls:`, with or without `source=bls`) returns the public table that would hold it, found by at
+most 16 primary-key lookups; the body then adds `inside_table: {series_id, tables, detail}`. The rule names the table, it does
+not prove that BLS publishes the id. The 404 of `/v1/series/{id}` carries the same field. A
 global infix-only query therefore answers `total: 0`. Where a count is capped (10,000 per database
 for a global search; the prefix retry, the id-prefix lookup, a large source) and the cap is reached, the body adds `"total_is_lower_bound": true` and
 `total` means "at least"; the field is absent otherwise. When the catalogue database is busy the answer is
@@ -306,7 +336,9 @@ Per dataset, projected from `unit_state` + `source_state` + registry cadence:
     "status": "ok",                       // ok | no_change | partial | transient_fail | discontinued
                                           //   | late | paused | retired  (vocabulary, see Canonical shapes)
     "last_updated": "2026-06-24T00:10:55Z",   // unit_state.last_success_utc
-    "source_date_accessed": "2026-06-24T00:10:55Z",
+    "source_date_accessed": "2026-06-24T00:10:55Z",   // when we last looked at the publisher: the last attempt
+                                          //   of an ok / no_change unit (an annual unit is looked at about once a
+                                          //   week), else the last success. It can be later than last_updated
     "source_version": "<upstream_vintage>",   // unit_state.upstream_vintage (may be null)
     "last_obs_date": "2026-06-23",
     "next_update_expected": "2026-06-25",     // last_success + cadence interval
@@ -437,7 +469,8 @@ diverged, these are the pinned canonical shapes (the verify pass enforces them):
 
 - **Status codes (reconciled).** `501 not_migrated` ONLY when the source has no resolver.
   A supported source whose at-rest object/file is **absent** → `502 {"error":"data_unavailable"}`
-  (the source is migrated; the object just isn't published yet). A present file/window
+  (the source is migrated; the object just isn't published yet). The same code answers for a file that is present but
+  **malformed**: its rows of the series cannot be served as they are. A present file/window
   that yields **zero rows** → `502 {"error":"resolver_empty"}`. `404` only when the id is
   not in the catalog, or when the publisher shows no number for it (`no_published_values`). Both implementations return the SAME code for the same condition.
 

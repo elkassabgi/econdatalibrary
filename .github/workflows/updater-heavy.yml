@@ -258,6 +258,11 @@ jobs:
           # answers on automatic downloads. updater/registry.yaml, entry imf_commodity, says why and how to end it;
           # put the members back then. registry.validate refuses a paused source in this list.
           ALL='["un_wpp","bundesbank","unctad_ictgoods"]'
+          # EXTRA: small sources that this workflow runs ONLY when `source` names one, never with the whole matrix.
+          # The daily run still reads them. nyfed: its values come out after the 06:00Z run, so the desktop
+          # dispatcher (tools/econ_dispatch.py EXTRAS) asks for one run of it at 14:30Z. Here and not in
+          # updater-daily.yml: a run of one source there sends the daily mail and runs the health gate again.
+          EXTRA='["nyfed"]'
           REQ='${{ inputs.source }}'
           if [ -z "$REQ" ]; then
             echo "sources=$ALL" >> "$GITHUB_OUTPUT"
@@ -265,9 +270,9 @@ jobs:
           else
             # Only dispatch a source that is actually IN the heavy set — a typo must
             # fail loudly here, not silently run nothing and report success (R50).
-            case "$ALL" in
+            case "$ALL $EXTRA" in
               *"\"$REQ\""*) echo "sources=[\"$REQ\"]" >> "$GITHUB_OUTPUT"; echo "matrix: $REQ" ;;
-              *) echo "::error::'$REQ' is not a heavy source. Valid: $ALL"; exit 1 ;;
+              *) echo "::error::'$REQ' is not a heavy source. Valid: $ALL $EXTRA"; exit 1 ;;
             esac
           fi
 

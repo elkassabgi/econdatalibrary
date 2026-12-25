@@ -57,7 +57,7 @@ UA = {"User-Agent": "Econ-Fin Data Library admin@hfdatalibrary.com"}
 
 # A flow is RE-SELECTED regardless of the catalogue diff when its last run ended in
 # any of these states — otherwise a once-broken flow is skipped forever ("freeze").
-_REDO_STATUSES = {"partial", "transient_fail", "definitive_fail", "empty", "error", "missing", None}
+_REDO_STATUSES = {"partial", "transient_fail", "definitive_fail", "empty", "error", "missing", "ask_again", None}
 
 # Selecting / fetching MORE than this many flows in a single tick is almost
 # certainly a corrupt catalogue diff (e.g. the stored snapshot was wiped so every
@@ -345,13 +345,24 @@ def select_flows(catalog: dict, state: dict, *, max_flows=DEFAULT_MAX_FLOWS_PER_
 # A flow whose LAST attempt ended in one of these finished it: its vintage was recorded. Any other
 # status (transient_fail, definitive_fail, partial) means the last attempt failed.
 _LAST_ATTEMPT_DONE = {"ok", "empty", "no_time_dimension"}
+ASK_AGAIN = "ask_again"     # no failure on the row, but not finished: queued in a pass that ended, or forget_unexplained. Counts as changed
+
+
+class Queued(TransientError):
+    """The publisher took the request and makes the data later ("queued, SUBMITTED"). It is not a failure of the flow:
+    run_giant asks it again at the end of the pass, and when it still does not come it waits 12 hours, never longer."""
+
+
+# A flow that raised Queued is asked again after the last selected flow, at most len(QUEUED_WAITS) times; a request is not
+# repeated earlier than so many seconds after the ticket before it.
+QUEUED_WAITS = (20, 40, 60)
 
 
 def _flow_class(meta: dict, st) -> str:
     """The ONE classification of a catalogue flow against its state row, shared by the capped
     count (_beyond_the_cap) and the retry-slice selection (_plan):
 
-      fresh    - never attempted (no row), or the vintage moved after a last attempt that FINISHED
+      fresh    - never attempted (no row), or the vintage moved after a last attempt that FINISHED, or ASK_AGAIN
       too_big  - booked too big for the runner (status `too_big`)
       failed   - the last attempt failed (any status not in _LAST_ATTEMPT_DONE) and its vintage
                  moved or its status is a redo status. No failure path records a vintage, so such
@@ -362,6 +373,8 @@ def _flow_class(meta: dict, st) -> str:
     if st is None:
         return "fresh"
     status = st.get("status")
+    if status == ASK_AGAIN:
+        return "fresh"
     if status == "too_big":
         return "too_big"
     moved = str(meta.get("vintage")) != str(st.get("vintage"))
@@ -412,7 +425,7 @@ RETRY_SLICE_FLOWS = 20
 RETRY_SLICE_SECONDS = 300
 RETRY_BASE_HOURS = 12
 RETRY_CAP_DAYS = 16
-_FAILURE_KEYS = ("fails", "failed_at", "failed_vintage", "fail_kind")
+_FAILURE_KEYS = ("fails", "failed_at", "failed_vintage", "fail_kind", "error")
 _TOO_BIG_KEYS = ("too_big_rows", "too_big_ceiling", "too_big_parser", "too_big_vintage", "too_big_at")
 
 
@@ -513,7 +526,8 @@ def _record_attempt(state: dict, fid: str, meta: dict) -> None:
     `fails` counts on from the previous value only when the previous status was a failure."""
     prior = state.get(fid)
     st = dict(prior or {})
-    prev_failed = prior is not None and prior.get("status") not in _LAST_ATTEMPT_DONE
+    prev_failed = prior is not None and prior.get("status") not in _LAST_ATTEMPT_DONE | {ASK_AGAIN}
+    st.pop("error", None)               # the reason of an older failure is not the reason of this one
     st.update(status="transient_fail", fail_kind="interrupted",
               fails=(_fails(prior) if prev_failed else 0) + 1,
               failed_at=_utcnow().isoformat(timespec="seconds"),
@@ -530,18 +544,38 @@ def _settle_attempt(state: dict, fid: str, tally) -> tuple:
         for k in _FAILURE_KEYS + _TOO_BIG_KEYS:
             st.pop(k, None)
         kind = "-"
+    elif status == ASK_AGAIN:
+        for k in _FAILURE_KEYS:
+            st.pop(k, None)
+        kind = "no rows" if st.get("no_rows") else "queued"
     elif status == "too_big":
         kind = st["fail_kind"] = "too_big"
     elif status == "definitive_fail":
         kind = st["fail_kind"] = "structural"
     elif status == "partial":
         kind = st["fail_kind"] = "merge_guard"
+    elif st.get("fail_kind") == "queued":       # set by run_giant in this attempt (_record_attempt wrote "interrupted")
+        kind, st["fails"] = "queued", 1         # 12 hours each time: the publisher works on it, the flow is not broken
     else:
         last = tally.transient_ids[-1] if tally.transient_ids else ""
         kind = st["fail_kind"] = ("unexpected" if (str(last).startswith(f"{fid}:")
                                                   and "UNEXPECTED" in str(last)) else "transient")
     state[fid] = st
     return status, kind
+
+
+def forget_unexplained(source_dir: str, source: str) -> list:
+    """Once: a flow booked definitive_fail with no reason in its row is asked again like a changed one, not through the
+    retry slice. Each failure now stores its reason ("error"), so the same call finds nothing in a later pass."""
+    state = load_state(source_dir)
+    ids = sorted(f for f, s in state.items() if isinstance(s, dict) and s.get("status") == "definitive_fail" and not s.get("error"))
+    if ids:
+        for f in ids:
+            state[f] = {**{k: v for k, v in state[f].items() if k not in _FAILURE_KEYS}, "status": ASK_AGAIN}
+        save_state(source_dir, state)
+        print(f"[{source}] ONCE: {len(ids):,} flow(s) had failed with no reason on record; their failure is forgotten and "
+              f"they are asked again as changed flows: {ids[:10]}", flush=True)
+    return ids
 
 
 def _retry_note(plan: dict, state: dict, catalog: dict, skipped: list,
@@ -770,6 +804,8 @@ def run_giant(unit, *, source, fetch_catalog, fetch_flow, csv_accept, rate, time
     cur: dict = {"fid": None}
     slice_spent = [0.0]
     slice_skipped: list = []
+    queue = list(selected)      # the flows of this pass; a queued flow is added again at the end
+    queued: dict = {}           # flow -> [tickets, the time of the last one]
 
     def _settle():
         fid_ = cur["fid"]
@@ -792,7 +828,7 @@ def run_giant(unit, *, source, fetch_catalog, fetch_flow, csv_accept, rate, time
         fid_ = timed["fid"]
         timed["fid"] = None
         rows = timed.get("rows")
-        print(f"[{source}] flow {timed['k']:,}/{len(selected):,} done {fid_}: "
+        print(f"[{source}] flow {timed['k']:,}/{len(queue):,} done {fid_}: "
               f"{(state.get(fid_) or {}).get('status')}, "
               f"{(f'{rows:,}' if isinstance(rows, int) else '-')} rows fetched, "
               f"{time.time() - timed['t0']:.1f}s", flush=True)
@@ -807,6 +843,16 @@ def run_giant(unit, *, source, fetch_catalog, fetch_flow, csv_accept, rate, time
         except Exception as e:                          # noqa: BLE001
             if checkpoint_every and _is_unit_timeout(e):
                 _checkpoint(n_done, "unit timeout")
+            raise
+
+    def _wait_for(fid_):
+        """Not earlier than QUEUED_WAITS seconds after the flow's last ticket. A limit that fires here is saved as in _pause."""
+        n, at = queued[fid_]
+        try:
+            time.sleep(max(0.0, QUEUED_WAITS[n - 1] - (_clock() - at)))
+        except Exception as e:                          # noqa: BLE001
+            if checkpoint_every and _is_unit_timeout(e):
+                _checkpoint(n_done - 1, "unit timeout")
             raise
 
     def _presave():
@@ -834,7 +880,7 @@ def run_giant(unit, *, source, fetch_catalog, fetch_flow, csv_accept, rate, time
     save_note = None       # set below when the final save failed and the changed set goes on
     not_started = None     # the flow the check below stopped BEFORE, when it ends the sweep
     try:
-        for n_done, fid in enumerate(selected, 1):
+        for n_done, fid in enumerate(queue, 1):
             # A LIMIT THAT FIRED AND WAS NOT DELIVERED ENDS THE SWEEP AT THE NEXT FLOW (report_changed_flows
             # only). The alarm sets the orchestrator's flag before it raises, and a library can swallow the
             # raise (an alarm inside an R2 request can be retried away). The sweep then ran on until some
@@ -844,8 +890,10 @@ def run_giant(unit, *, source, fetch_catalog, fetch_flow, csv_accept, rate, time
                 if checkpoint_every:
                     _checkpoint(n_done - 1, "unit timeout")
                 not_started = n_done
-                raise _undelivered_limit(n_done - 1, len(selected))
-            in_slice = plan is not None and fid in plan["slice"]
+                raise _undelivered_limit(n_done - 1, len(queue))
+            if fid in queued:
+                _wait_for(fid)
+            in_slice = plan is not None and fid in plan["slice"] and fid not in queued
             if in_slice and slice_spent[0] >= RETRY_SLICE_SECONDS:
                 # the slice's time is spent: this flow stays due, untouched, for a later pass
                 slice_skipped.append(fid)
@@ -868,8 +916,8 @@ def run_giant(unit, *, source, fetch_catalog, fetch_flow, csv_accept, rate, time
                 _checkpoint(0, "before the first flow")
             # Every 25 flows, and always on the last one. Bounded on purpose: one line per flow
             # would bury a 1,400-flow sweep's real events in noise.
-            if n_done % 25 == 0 or n_done == len(selected):
-                print(f"[{source}] {n_done:,}/{len(selected):,} flows — "
+            if n_done % 25 == 0 or n_done == len(queue):
+                print(f"[{source}] {n_done:,}/{len(queue):,} flows — "
                       f"+{tally.added:,} rows, {tally.empty:,} quiet, "
                       f"{tally.transient:,} transient, {tally.structural:,} structural, "
                       f"{time.time() - t_start:,.0f}s", flush=True)
@@ -879,7 +927,7 @@ def run_giant(unit, *, source, fetch_catalog, fetch_flow, csv_accept, rate, time
                 # The start line comes BEFORE the stored-footer read and the fetch, so a flow that a kill
                 # ends is still on record with its start time (see flow_log in the docstring).
                 timed.update(fid=fid, k=n_done, t0=time.time(), rows=None)
-                print(f"[{source}] flow {n_done:,}/{len(selected):,} start {fid} at "
+                print(f"[{source}] flow {n_done:,}/{len(queue):,} start {fid} at "
                       f"{time.strftime('%Y-%m-%dT%H:%M:%S', time.gmtime(timed['t0']))}Z "
                       f"(unit +{timed['t0'] - t_start:,.0f}s)", flush=True)
             since = sane_since(_stored_max(out_path))
@@ -894,11 +942,25 @@ def run_giant(unit, *, source, fetch_catalog, fetch_flow, csv_accept, rate, time
                     # failure (DeepSeek advisory review F2, 2026-09-15).
                     _checkpoint(n_done - 1, "unit timeout")
                     raise
+                if isinstance(e, Queued):
+                    n = queued.get(fid, (0, 0))[0] + 1
+                    queued[fid] = (n, _clock())
+                    if n <= len(QUEUED_WAITS):
+                        # Not a failure yet, nothing is counted. A pass that ends before the second ask leaves
+                        # ASK_AGAIN: the next pass takes the flow as a changed one, not through the retry slice.
+                        flow_st["status"] = ASK_AGAIN
+                        queue.append(fid)
+                    else:
+                        flow_st.update(status="transient_fail", fail_kind="queued", error=str(e)[:200])
+                        tally.transient_unit(f"{fid}: {str(e)[-60:]}")
+                    state[fid] = flow_st
+                    _pause()
+                    continue
                 # NAME THE FLOW. _giant drives the biggest sources (oecd et al) over `selected`
                 # flows, so an unlabelled count is the least actionable row in the system: hundreds
                 # of flows, one number, five different causes below.
                 tally.transient_unit(f"{fid}: {str(e)[-60:]}")
-                flow_st.update(status="transient_fail")  # vintage NOT advanced -> reselected next tick
+                flow_st.update(status="transient_fail", error=str(e)[:200])  # vintage NOT advanced -> reselected next tick
                 state[fid] = flow_st
                 _pause()
                 continue
@@ -932,7 +994,7 @@ def run_giant(unit, *, source, fetch_catalog, fetch_flow, csv_accept, rate, time
                     _checkpoint(n_done - 1, "unit timeout")
                     raise
                 tally.transient_unit(f"{fid}: UNEXPECTED {type(e).__name__}: {str(e)[-60:]}")
-                flow_st.update(status="transient_fail")
+                flow_st.update(status="transient_fail", error=f"{type(e).__name__}: {str(e)}"[:200])
                 state[fid] = flow_st
                 _pause()
                 continue
@@ -959,8 +1021,9 @@ def run_giant(unit, *, source, fetch_catalog, fetch_flow, csv_accept, rate, time
                 _pause()
                 continue
             if status == "transient":
-                tally.transient_unit(f"{fid}: fetch_flow reported transient")
-                flow_st.update(status="transient_fail")
+                why = (table.get("why") if isinstance(table, dict) else None) or "fetch_flow reported transient"
+                tally.transient_unit(f"{fid}: {why}")
+                flow_st.update(status="transient_fail", error=why[:200])
                 state[fid] = flow_st
                 _pause()
                 continue
@@ -979,14 +1042,14 @@ def run_giant(unit, *, source, fetch_catalog, fetch_flow, csv_accept, rate, time
                     print(f"[{source}] {fid}: the stored keys could not be read ({type(e).__name__}: "
                           f"{str(e)[:120]}); not merged", flush=True)
                     tally.transient_unit(f"{fid}: stored keys not read: {type(e).__name__}")
-                    flow_st.update(status="transient_fail")
+                    flow_st.update(status="transient_fail", error=f"stored keys not read: {type(e).__name__}")
                     state[fid] = flow_st
                     _pause()
                     continue
             if status == "structural":
-                why = table.get("why") if isinstance(table, dict) else None
-                tally.structural_unit(f"{fid}: {why or 'fetch_flow reported structural'}")
-                flow_st.update(status="definitive_fail", **({"error": why[:200]} if why else {}))
+                why = (table.get("why") if isinstance(table, dict) else None) or "fetch_flow reported structural"
+                tally.structural_unit(f"{fid}: {why}")
+                flow_st.update(status="definitive_fail", error=why[:200])
                 state[fid] = flow_st
                 _pause()
                 continue
@@ -1005,12 +1068,32 @@ def run_giant(unit, *, source, fetch_catalog, fetch_flow, csv_accept, rate, time
                 if _stored_max(out_path) is not None:
                     tally.structural_unit(
                         f"{fid}: TIME_PERIOD column GONE from a flow that has rows (break)")
-                    flow_st.update(status="definitive_fail")
+                    flow_st.update(status="definitive_fail", error="TIME_PERIOD column gone from a flow that has rows")
                 else:
                     tally.no_time_unit(fid)
                     # Advance the vintage: re-probe only when the publisher republishes the
                     # dataset, instead of re-fetching a permanent condition every tick.
                     flow_st.update(status="no_time_dimension", vintage=meta.get("vintage"))
+                state[fid] = flow_st
+                _pause()
+                continue
+            if (status != "no_change" and (table is None or table.num_rows == 0) and since is not None
+                    and _stored_max(out_path) is not None):
+                # WE HOLD ROWS OF IT AND ASKED FROM A DAY THAT WE HOLD, so the answer must have at least one row. Until
+                # 2026-12-24 this counted as quiet and took the new vintage: a 404 for a table that moved looked like
+                # "no new data". The vintage stays now. The first time a later pass asks again (ASK_AGAIN), the second
+                # time in a row it is a named failure, unless a person wrote the flow in _ended_tables.
+                said, before = "an answer without a row", tally.missing
+                if not flow_st.pop("no_rows", None):
+                    print(f"[{source}] {fid}: {said}, stored rows kept; a later pass asks again", flush=True)
+                    tally.empty_unit()
+                    flow_st.update(status=ASK_AGAIN, no_rows=1)
+                else:
+                    tally.missing_unit(source, fid, said, held=True)
+                    if tally.missing > before:
+                        flow_st.update(status="transient_fail", error=said + ", stored rows kept", no_rows=1)
+                    else:
+                        flow_st.update(status="empty", vintage=meta.get("vintage"))
                 state[fid] = flow_st
                 _pause()
                 continue
@@ -1090,7 +1173,7 @@ def run_giant(unit, *, source, fetch_catalog, fetch_flow, csv_accept, rate, time
                 # publishes anything, so one flow is retried next tick instead of the sweep ending
                 # here and the same flow ending the next sweep too (2026-09-14 review).
                 tally.transient_unit(f"{fid}: merge UNEXPECTED {type(e).__name__}: {str(e)[-60:]}")
-                flow_st.update(status="transient_fail")
+                flow_st.update(status="transient_fail", error=f"merge {type(e).__name__}: {str(e)}"[:200])
                 state[fid] = flow_st
                 _pause()
                 continue
@@ -1100,6 +1183,7 @@ def run_giant(unit, *, source, fetch_catalog, fetch_flow, csv_accept, rate, time
             total_rows += n
             if last and (max_last is None or str(last) > str(max_last)):
                 max_last = str(last)
+            flow_st.pop("no_rows", None)
             flow_st.update(status="ok", vintage=meta.get("vintage"), last_obs_date=last,
                            obs_count=n)
             state[fid] = flow_st
@@ -1118,10 +1202,10 @@ def run_giant(unit, *, source, fetch_catalog, fetch_flow, csv_accept, rate, time
         if not (report_changed_flows and changed_flows and _hard_limit_fired(e)):
             raise
         if not_started == n_done:
-            where = (f"after {n_done - 1:,} of {len(selected):,} flows (flow {n_done:,} was not "
+            where = (f"after {n_done - 1:,} of {len(queue):,} flows (flow {n_done:,} was not "
                      f"started)")
         else:
-            where = f"in flow {n_done:,} of {len(selected):,}"
+            where = f"in flow {n_done:,} of {len(queue):,}"
         limit_note = (f"hard limit reached {where} ({type(e).__name__}): the sweep stopped there, "
                       f"{len(changed_flows):,} changed flow(s) go to the CSV step and the rest is "
                       f"fetched in a later pass (+{tally.added} rows)")
@@ -1155,6 +1239,11 @@ def run_giant(unit, *, source, fetch_catalog, fetch_flow, csv_accept, rate, time
                      f"since the last saved checkpoint are fetched again in a later pass")
         print(f"[{source}] {save_note}; {len(changed_flows):,} changed flow(s) still go to the "
               f"CSV step", flush=True)
+
+    if queued:
+        still = sorted(f for f in queued if (state.get(f) or {}).get("status") not in _LAST_ATTEMPT_DONE)
+        print(f"[{source}] queued by the publisher and asked again at the end of the pass: {len(queued):,} flow(s); "
+              f"{len(still):,} still without data {still[:20]}", flush=True)
 
     if report_changed_flows:
         # THE LINE THE ROLLOUT EVIDENCE IS READ FROM (final-diff review, condition 3): the

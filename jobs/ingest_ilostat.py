@@ -43,6 +43,8 @@ import pyarrow.parquet as pq
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))   # derived, never hardcoded
 sys.path.insert(0, ROOT)
+from updater import blob, whole_file_guard as guard  # noqa: E402
+from updater.whole_file_guard import FileRefused  # noqa: E402
 
 RAW = os.path.join(ROOT, "data", "raw", "ilostat")
 OUT = os.path.join(ROOT, "data", "clean_full", "ilostat")
@@ -58,21 +60,29 @@ FREQ_MAP = {"A": "A", "Q": "Q", "M": "M"}
 
 
 def http_get(url, timeout, retries=5):
-    """GET with exponential backoff. Returns the response or raises."""
-    last = None
+    """GET with exponential backoff. Returns the response or raises. FileRefused when the last try was cut: the body is
+    shorter than its stated length."""
+    last = short = None
     for attempt in range(retries):
+        short = None
         try:
             r = requests.get(url, headers=HEADERS, timeout=timeout)
             if r.status_code == 200:
-                return r
-            last = f"HTTP {r.status_code}"
+                short = guard.stated_length(r.headers, r.content)
+                if short is None:
+                    return r
+            last = short or f"HTTP {r.status_code}"
             # 4xx other than 429 won't fix on retry
             if 400 <= r.status_code < 500 and r.status_code != 429:
                 raise RuntimeError(f"{last} for {url}")
         except requests.RequestException as e:  # noqa: PERF203
             last = str(e)
+            if "IncompleteRead" in last:                 # the HTTP library saw the cut itself
+                short = f"the download was cut ({last[:120]})"
         sleep = min(60, 2 ** attempt) + (attempt * 0.3)
         time.sleep(sleep)
+    if short:
+        raise FileRefused("ilostat", f"{short}, {retries} tries, {url}")
     raise RuntimeError(f"giving up after {retries} tries ({last}) for {url}")
 
 
@@ -149,8 +159,8 @@ def build_table(raw_tbl, indicator_code):
 
     if "obs_value" in cols:
         vals = raw_tbl.column("obs_value").cast(pa.float64())
-    else:
-        vals = pa.nulls(n, pa.float64())
+    else:                                                # never "all empty": that would replace good numbers
+        raise FileRefused(f"ilostat/{indicator_code}", "the download has no column obs_value")
 
     # ---- vectorized date parse ------------------------------------------
     # year = first 4 chars; period type from char at index 4 (Q / M / none)
@@ -237,8 +247,32 @@ def append_manifest(rec):
             w.writerow(rec)
 
 
+def _report_loss(name, new_path, old_path):
+    """Print what the new file takes away for a date (updater/whole_file_guard.py). Only a report. Before T0 the old
+    file is fetched from the object store for it, within the time limit of the report."""
+    if guard.spent():
+        guard.skipped()
+        return
+    t = time.monotonic()
+    try:
+        got = blob.local_copy(old_path)
+    except Exception as e:  # noqa: BLE001 - a report never stops a write
+        print(f"{guard.REPORT_WORD} {name} NOT MEASURED ({type(e).__name__})", flush=True)
+        got = None
+    guard.took(time.monotonic() - t)
+    if got is None:
+        guard.skipped()
+        return
+    try:
+        guard.report(name, [got[0]], [new_path])
+    finally:
+        if got[1] and os.path.exists(got[0]):
+            os.remove(got[0])
+
+
 def process_one(ds, dry=False):
-    """Download + write one indicator id. Returns (id, rows, n_series, status)."""
+    """Download + write one indicator id. Returns (id, rows, n_series, expected, status, first date, last date, bytes,
+    seconds). Raises FileRefused, and leaves the old file, when the new one is not usable or is cut."""
     iid = ds["id"]
     indicator = ds.get("indicator") or iid
     try:
@@ -263,14 +297,30 @@ def process_one(ds, dry=False):
     if dry:
         return iid, rows, nser, expected, "dry", mn, mx, nbytes, secs
 
+    name = f"ilostat/{iid}"
+    old_rows = blob.row_count(out_path)                  # the published file: the object store before T0
     if tbl is None or rows == 0:
+        if old_rows:
+            raise FileRefused(name, f"the new file has no rows, the old one has {old_rows:,}")
         append_manifest({"id": iid, "status": "empty", "rows": 0, "n_series": 0,
                          "expected": expected, "start": "", "end": "",
                          "bytes": nbytes, "secs": round(secs, 1)})
         return iid, 0, 0, expected, "empty", mn, mx, nbytes, secs
 
+    if rows < expected and rows < old_rows:
+        raise FileRefused(name, f"{rows:,} rows came, ILO's list states {expected:,} and the old file has {old_rows:,}")
+
     tmp = out_path + ".tmp"
     pq.write_table(tbl, tmp, compression="zstd")
+    try:
+        guard.refuse_if_unusable(name, [tmp], old_rows)
+        if old_rows:
+            _report_loss(name, tmp, out_path)
+    except BaseException:
+        os.remove(tmp)
+        raise
+    from core.atomic import to_disk  # noqa: PLC0415
+    to_disk(tmp)
     os.replace(tmp, out_path)
     status = "full" if rows >= expected else "short"
     append_manifest({"id": iid, "status": status, "rows": rows, "n_series": nser,

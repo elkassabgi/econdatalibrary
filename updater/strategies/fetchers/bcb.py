@@ -1,56 +1,49 @@
-"""S2 fetcher — Banco Central do Brasil (BCB), SGS time-series system. No key.
+"""S2 fetcher - Banco Central do Brasil (BCB), SGS time-series system. No key.
 
-Layout: a SINGLE parquet under clean_full/bcb/bcb.parquet with schema
-(series_key, obs_date, value) where series_key = "label:sid" (composite key the
-ingester wrote). We learn each curated series' last obs_date from that parquet,
-then request observations from that boundary forward via the SGS native
-Brazilian-date filter (dataInicial / dataFinal, DD/MM/YYYY). New rows are merged
-into the one file (dedup on series_key+obs_date, new wins on revision, never-shrink).
+One file, clean_full/bcb/bcb.parquet (series_key "label:sid", obs_date, value).
+Address: https://api.bcb.gov.br/dados/serie/bcdata.sgs.{sid}/dados?formato=json, dates DD/MM/YYYY. A daily series answers 406
+without dates and gives at most 10 years in one request.
 
-API: GET https://api.bcb.gov.br/dados/serie/bcdata.sgs.{sid}/dados?formato=json
-     daily series 406 on full-history -> require a date range; we always send one.
-Date format is Brazilian DD/MM/YYYY in BOTH request and response.
+EVERY PASS READS EVERY SERIES WHOLE (since 2026-12-24). Before, a pass asked only from the last stored day, so a revision of an
+older day never came: of 104,118 stored values, 2,057 were not the bank's values any more, 655 of them by more than 1 %. The daily
+series also began in 1994, although the bank has six of them from 1984 to 1991 on. All series whole are about 150 requests.
 
-Curated series list / endpoint / labels are reused verbatim from jobs/ingest_bcb.py
-(do not re-discover). On a Jan-1 boundary we widen the window to the prior year so
-a year-rollover never misses the trailing observation of the old year.
-
-HONEST-STATUS CONTRACT (Tally + finalize):
-  Each curated series is a sub-unit. Per series we record on a Tally:
-    added_unit(n)    rows merged for the series (n>0 new, n==0 empty)
-    empty_unit()     series legitimately returned no data (404/400, or — after the
-                     retry budget — a 200 "Requisição inválida" page, since the
-                     hardcoded catalog can legitimately hold a retired sid)
-    transient_unit() the series hit a TransientError (timeout/5xx/429/network, or a
-                     genuinely-empty/non-JSON 200) — record and KEEP GOING
-  finalize() then returns 'ok'/'no_change' only when no series transient/structural-
-  failed; 'partial' on any transient (so the orchestrator does NOT stamp success and
-  a later pass selects the unit again, per base.Strategy.is_due); and raises DefinitiveError on a large all-empty window
-  (a wholesale outage masquerading as "every series is quiet").
+Rules:
+  - NO ROW EVER LEAVES. A stored day that the bank does not give now stays. An answer that lacks more than 5 % of the stored days
+    is not used, and the series is named. The same when the newest stored day is not in the answer: else a series whose last
+    years the bank does not send would read "nothing changed".
+  - A 400, a 404 or an error page for a series of which we hold rows is an ERROR with its name (Tally.missing_unit), never "no data".
+  - Result.changed_keys names the series whose numbers changed, so only their CSVs are made again. The names also stand in
+    _changed.json until the pass has ended: a pass that is stopped after the write does not lose them.
+  - The pass has a time limit. What is left is "deferred", and a later pass asks only that (RotationCycle).
 """
 from __future__ import annotations
 import datetime as dt
+import json
 import os
 import time
 
 import pyarrow as pa
-import pyarrow.compute as pc
 import requests
 
 from ... import config, blob, merge
-from ...errors import TransientError, DefinitiveError
+from ...errors import DefinitiveError, TransientError
 from ..base import Result
-from ._common import (Deadline, Tally, finalize, load_rotation, rotate_after,
-                      save_rotation)
+from ._common import (Deadline, RotationCycle, Tally, finalize, load_rotation,
+                      rotate_after, save_rotation)
 
 UA = {"User-Agent": "Econ-Fin Data Library admin@hfdatalibrary.com"}
 BASE = "https://api.bcb.gov.br/dados/serie/bcdata.sgs.{sid}/dados"
 DEDUP = ("series_key", "obs_date")
 SOURCE = "bcb"
 RATE = 0.3
-# SGS daily series cap a single request at ~10 years; chunk backfills accordingly.
-WINDOW = dt.timedelta(days=9 * 365)
-HISTORY_START = dt.date(1994, 1, 1)
+WINDOW = dt.timedelta(days=9 * 365)       # a daily series gives at most 10 years in one request
+HISTORY_START = dt.date(1980, 1, 1)      # the first day of the oldest daily series is 1984-11-28 (looked back to 1966 on 2026-12-24)
+LACKS = 0.05
+CHANGED = "_changed.json"
+# The bank answers with an error page for these seven numbers (2026-12-24) and we hold no row of them. The page takes 30 seconds,
+# so each pass asks only one of them: a number that comes back is seen within a week of daily passes.
+REFUSED = (3699, 13008, 20619, 22562, 27792, 27793, 31916)
 
 # ── Curated SGS series catalog — copied from jobs/ingest_bcb.py (series_id, label, desc).
 # Reused verbatim so the fetcher writes the SAME series_key "label:sid" the ingester did.
@@ -160,12 +153,6 @@ for _sid, _label, _desc in SERIES:
         _dedup_series.append((_sid, _label, _desc))
 SERIES = _dedup_series
 
-# Sentinel returned by _get when a 200 body is the SGS "Requisição inválida" page
-# AFTER the retry budget is exhausted — i.e. a (likely-retired) invalid sid, treated
-# as legitimately-empty for that series rather than a transient throttle.
-_INVALID = object()
-
-
 def _parse_bcb_date(s: str) -> dt.date | None:
     """Parse BCB date formats: DD/MM/YYYY, MM/YYYY, YYYY."""
     s = (s or "").strip()
@@ -181,310 +168,205 @@ def _parse_bcb_date(s: str) -> dt.date | None:
     return None
 
 
-def _get(sid: int, di: dt.date, df: dt.date, sess: requests.Session,
-         tries: int = 5, html_tries: int = 3):
-    """Fetch one SGS chunk for [di, df] (Brazilian dates).
+def _get(sid: int, sess: requests.Session, di: dt.date | None = None, df: dt.date | None = None,
+         tries: int = 5, html_tries: int = 3) -> tuple[list | None, str]:
+    """(the rows, "") or (None, what the bank answered: "HTTP 404", "HTTP 406" = needs dates, an error page).
 
-    Returns:
-      list[dict]  -> parsed observations (possibly empty list on a quiet range)
-      None        -> 404/400: series/range not available (legitimately empty)
-      _INVALID    -> 200 "Requisição inválida / Bad request" page that PERSISTED
-                     through the whole retry budget (a likely-retired invalid sid —
-                     legitimately empty for that series, NOT a structural break)
+    SGS gives its page "Requisicao invalida / Bad request" with status 200 for a number that does not exist AND under load, so
+    it is asked again a few times first. On 2026-12-24 its cache gave an empty 304 for one series for minutes, to a request that
+    names no known copy; the same question with other dates got the series. Raises TransientError when the bank cannot be reached
+    or answers something else: one series is then named, and the others go on."""
+    params = {"formato": "json"}
 
-    Raises:
-      TransientError  -> timeout/5xx/429/network, OR a genuinely empty/non-JSON 200
-                         body, OR an HTML "Requisição inválida" page that is still
-                         being served (retried within budget — BCB SGS is known to
-                         return this 200 HTML page under load/throttle, so it is
-                         NOT an unconditional permanent skip).
-      DefinitiveError -> other hard 4xx.
-    """
-    url = BASE.format(sid=sid)
-    params = {
-        "formato": "json",
-        "dataInicial": di.strftime("%d/%m/%Y"),
-        "dataFinal": df.strftime("%d/%m/%Y"),
-    }
+    def dates(a, b):
+        params.update(dataInicial=a.strftime("%d/%m/%Y"), dataFinal=b.strftime("%d/%m/%Y"))
+    if di:
+        dates(di, df)
+    why = "no response"
     for a in range(tries):
+        if a:
+            time.sleep(min(2 ** a, 30))
         try:
-            r = sess.get(url, params=params, headers=UA, timeout=120)
+            r = sess.get(BASE.format(sid=sid), params=params, headers=UA, timeout=120)
         except (requests.Timeout, requests.ConnectionError) as e:
-            if a == tries - 1:
-                raise TransientError(f"BCB sid={sid}: {e}")
-            time.sleep(min(2 ** a, 30)); continue
+            why = type(e).__name__
+            continue
         if r.status_code == 200:
-            body = r.text
-            stripped = body.lstrip()
-            if stripped[:1] in ("[", "{"):
-                try:
-                    payload = r.json()
-                except ValueError:
-                    payload = None
-                # A JSON array (possibly empty) is the success shape; a non-list 200
-                # JSON is an unexpected envelope -> retry as transient.
-                if isinstance(payload, list):
-                    return payload
-                if a == tries - 1:
-                    raise TransientError(f"BCB sid={sid}: 200 non-list JSON body")
-                time.sleep(min(2 ** a, 30)); continue
-            # 200 + non-JSON body. SGS returns an HTML "Requisição inválida! / Bad
-            # request!" page (HTTP 200) BOTH for genuinely invalid/nonexistent series
-            # ids AND under load/throttle. We can't tell them apart from one response,
-            # so RETRY within the backoff budget (transient) and only after it is
-            # exhausted treat it as a (likely-retired) invalid sid -> legitimately
-            # empty for that series. This stops a transient overload being laundered
-            # into "fresh / no new rows" while still tolerating a dead catalog entry.
-            low = stripped.lower()
-            if ("requisi" in low) or ("bad request" in low) or ("<html" in low) or ("<!doctype" in low):
-                # Retry on a SHORT, bounded schedule: a real throttle clears quickly,
-                # and an actually-invalid sid serves this page forever, so a long
-                # exponential budget would just waste minutes per dead catalog entry.
-                if a >= html_tries - 1:
-                    return _INVALID  # persisted across the short budget -> invalid sid, skip
-                time.sleep(min(1.5 * (a + 1), 5)); continue
-            # Genuinely empty / unexpected 200 body -> transient (back off and retry).
-            if a == tries - 1:
-                raise TransientError(f"BCB sid={sid}: empty/non-JSON 200 body")
-            time.sleep(min(2 ** a, 30)); continue
-        if r.status_code in (404, 400):
-            return None  # series/range not available — legitimately empty for this series
-        if r.status_code in (429, 500, 502, 503, 504):
-            if a == tries - 1:
-                raise TransientError(f"BCB sid={sid} HTTP {r.status_code}")
-            time.sleep(min(2 ** a, 30)); continue
-        raise DefinitiveError(f"BCB sid={sid} HTTP {r.status_code}")
-    # Defensive: loop fell through without returning (should not happen).
-    raise TransientError(f"BCB sid={sid}: no response after {tries} attempts")
+            try:
+                got = r.json()
+            except ValueError:
+                got = None
+            if isinstance(got, list):
+                return got, ""
+            why = "200 without a list"
+            low = r.text.lstrip().lower()
+            if a >= html_tries - 1 and (low.startswith("<") or "requisi" in low or "bad request" in low):
+                return None, "an error page with status 200"
+        elif r.status_code in (400, 404, 406):
+            return None, f"HTTP {r.status_code}"
+        elif r.status_code in (304, 429, 500, 502, 503, 504):
+            why = f"HTTP {r.status_code}"
+            if r.status_code == 304:                   # another question with the same answer: all years, or the window a day longer
+                di, df = (di - dt.timedelta(days=1), df) if di else (dt.date(1900, 1, 1), dt.date.today() + dt.timedelta(days=3650))
+                dates(di, df)
+        else:
+            raise TransientError(f"BCB sid={sid}: HTTP {r.status_code}")
+    raise TransientError(f"BCB sid={sid}: {why} after {tries} attempts")
 
 
-def _series_start(sid: int, last_max: dict, since: str | None, today: dt.date) -> dt.date:
-    """First date to request for a series (INCLUSIVE of the last stored obs).
-
-    - known last obs in parquet -> that same day (re-fetch it so an in-place
-      revision to the latest value is captured; merge dedups the overlap). On a
-      Jan-1 boundary widen to prior year so a rollover never drops the old year's
-      trailing observation.
-    - else 'since' -> that date.
-    - else full history from HISTORY_START (first-time backfill of a missing series).
-    """
-    md = last_max.get(sid)
-    if md is not None:
-        start = md  # inclusive: re-request the boundary day to catch same-day revisions
-        if today.month == 1 and today.day == 1:
-            start = min(start, dt.date(today.year - 1, 1, 1))
-        return start
-    # md is None: this series has NO on-disk history. Only trust the unit-level
-    # `since` when the ENTIRE parquet is empty (a genuine first run). If other
-    # series have already landed, this is a new/never-landed series and MUST be
-    # backfilled from origin — using the unit-wide frontier here would silently
-    # skip its entire pre-`since` history forever.
-    if since and not last_max:
+def _values(rows: list) -> dict[dt.date, float]:
+    out = {}
+    for x in rows:
+        d, v = _parse_bcb_date(x.get("data", "")), x.get("valor")
         try:
-            return dt.date.fromisoformat(since)
+            v = float(str(v).replace(",", "."))
         except ValueError:
-            pass
-    return HISTORY_START
-
-
-def _last_max_by_sid(path: str) -> dict[int, dt.date]:
-    """Per-series last obs_date keyed by sid, parsed from existing series_key 'label:sid'."""
-    out: dict[int, dt.date] = {}
-    if not blob.exists(path):
-        return out
-    t = blob.read_table(path)
-    if t.num_rows == 0 or "series_key" not in t.column_names:
-        return out
-    keys = t.column("series_key")
-    for sk in set(keys.to_pylist()):
-        if ":" not in sk:
             continue
-        try:
-            sid = int(sk.split(":")[1])
-        except (ValueError, IndexError):
-            continue
-        mask = pc.equal(keys, sk)
-        m = pc.max(t.filter(mask).column("obs_date")).as_py()
-        if isinstance(m, dt.datetime):
-            m = m.date()
-        if m is not None:
-            prev = out.get(sid)
-            if prev is None or m > prev:
-                out[sid] = m
+        if d is not None and v == v:
+            out[d] = v
     return out
+
+
+def _whole(sid: int, first: dt.date | None, today: dt.date, sess: requests.Session) -> tuple[dict, str]:
+    """({date: value} of the whole series, ""), or ({}, what the bank answered). `first` = our oldest day, None if we hold no row:
+    then an error page is believed at once."""
+    rows, why = _get(sid, sess, html_tries=3 if first else 1)
+    if rows is not None:
+        return _values(rows), ""
+    if why != "HTTP 406":
+        return {}, why
+    out, end, start = {}, today, min(HISTORY_START, first or HISTORY_START)
+    while end >= start:                        # back from today, so that the newest years are always in one whole window
+        cur = max(end - WINDOW, start)
+        time.sleep(RATE)
+        rows, w = _get(sid, sess, cur, end)
+        if rows is not None:
+            out.update(_values(rows))
+        elif w != "HTTP 404":                  # 404: no value in these years, such as those before the first day
+            return {}, f"{w} for {cur}..{end}"
+        end = cur - dt.timedelta(days=1)
+    return out, "" if out else "HTTP 404"
+
+
+def _changed_before(path: str) -> dict:
+    b = blob.read_bytes(path)
+    if b is None:
+        return {}
+    try:
+        got = json.loads(b)
+    except ValueError as e:
+        raise DefinitiveError(f"bcb: {CHANGED} cannot be read ({e}); nothing was written") from None
+    if not isinstance(got, dict):
+        raise DefinitiveError(f"bcb: {CHANGED} is not a list of names; nothing was written")
+    return got
 
 
 def update(unit, since) -> Result:
     out_dir = config.source_dir("bcb")
     os.makedirs(out_dir, exist_ok=True)
     path = os.path.join(out_dir, "bcb.parquet")
-    before = blob.row_count(path)
+    old: dict[str, dict[dt.date, float]] = {}
+    before = 0
+    if blob.exists(path):
+        t = blob.read_table(path, columns=["series_key", "obs_date", "value"])
+        before = t.num_rows
+        for k, d, v in zip(t["series_key"].to_pylist(), t["obs_date"].to_pylist(), t["value"].to_pylist()):
+            old.setdefault(k, {})[d] = v
 
-    last_max = _last_max_by_sid(path)
     today = dt.date.today()
     sess = requests.Session()
-
     tally = Tally()
-    # Per-series cursor: max obs_date we WROTE for each series_key this run, seeded
-    # from the on-disk frontier so an untouched series still reports its real cursor
-    # (a frozen series can't hide behind the unit-level max).
-    cursors: dict[str, dt.date] = {}
-    for sid, label, _desc in SERIES:
-        md = last_max.get(sid)
-        if md is not None:
-            cursors[f"{label}:{sid}"] = md
-
+    # a frozen series cannot hide behind the last date of the source: every series reports its own
+    cursors = {k: max(v) for k, v in old.items()}
+    names = os.path.join(out_dir, CHANGED)
+    changed: dict[str, str] = _changed_before(names)      # of a pass that was stopped; {} after a finished one
+    left = bool(changed)
     keys: list[str] = []
     dates: list[dt.date] = []
     vals: list[float] = []
+    rows_new = 0
 
-    # BOUND BELOW THE ORCHESTRATOR'S 45-MINUTE CAP, AND ROTATE.
-    # bcb's measured cloud runs are 47.9 and 49.2 minutes — CONSISTENTLY over the cap, which
-    # landed 2026-08-01 (36130d02), after bcb's last run. There is exactly one
-    # merge_and_write in this function and it sits after the loop, so the next run would be
-    # killed mid-sweep and store NOTHING: a discard, not a truncation (R243).
-    #
-    # SERIES is a module-level literal, i.e. a fixed order, so a bound alone would re-walk
-    # the same head every run and never reach the tail (R190). 30 minutes carries the sweep
-    # across in two ticks.
-    budget_min = float(os.environ.get("BCB_BUDGET_MIN", "30"))
-    dl = Deadline(minutes=budget_min)
-    # Bookmark on the SERIES_KEY, not the sid: sids are ints (a bookmark is a string, so
-    # `kf(it) == bookmark` would never match and the rotation would silently never
-    # advance) and they are not unique — 1, 188, 7326 and 13762 each appear twice under
-    # different labels. "label:sid" is the identity the store itself uses.
-    order = rotate_after(list(SERIES), load_rotation(out_dir),
-                         key=lambda t: f"{t[1]}:{t[0]}")
-    stopped_early = False
-    last_sid = ""
-    done_series = 0
-
-    for sid, label, _desc in order:
+    # One write after the loop, so the limit is well below the 45 minutes after which the orchestrator stops a source (R243).
+    # The bookmark is "label:sid": sids are ints and would never match it, and "label:sid" is the identity in the store.
+    dl = Deadline(minutes=float(os.environ.get("BCB_BUDGET_MIN", "30")))
+    due = [t for t in SERIES if t[0] not in REFUSED or f"{t[1]}:{t[0]}" in old
+           or REFUSED.index(t[0]) == today.toordinal() % len(REFUSED)]
+    # no sweep_days: in a daily source a lost series must not hold the others back for days
+    cycle = RotationCycle(out_dir, [f"{t[1]}:{t[0]}" for t in due])
+    order = [t for t in rotate_after(due, load_rotation(out_dir), key=lambda t: f"{t[1]}:{t[0]}")
+             if not cycle.done(f"{t[1]}:{t[0]}")]
+    stopped = False
+    last_key = ""
+    for n, (sid, label, _desc) in enumerate(order):
         if dl.spent():
-            stopped_early = True
-            print(f"[{SOURCE}] budget of {budget_min:.0f} min spent after "
-                  f"{dl.elapsed_min():.1f} min — {done_series}/{len(order)} series done, "
-                  f"{len(order) - done_series} deferred to a later pass "
-                  f"(resuming after {last_sid!r})", flush=True)
+            stopped = True
+            print(f"[{SOURCE}] {dl.elapsed_min():.0f} minutes spent: {n} of {len(order)} series read; a later pass goes on "
+                  f"after {last_key!r}", flush=True)
             break
-        done_series += 1
-        series_key = f"{label}:{sid}"
-        last_sid = series_key
-        start = _series_start(sid, last_max, since, today)
-        if start > today:
-            tally.empty_unit()  # already current through today — nothing to request
-            continue
-
-        cur = start
-        s_keys: list[str] = []
-        s_dates: list[dt.date] = []
-        s_vals: list[float] = []
-        had_transient = False
-        had_data = False     # any chunk came back as a (possibly empty) JSON list
-        had_invalid = False  # any chunk persisted the "Requisição inválida" 200 page
-        while cur <= today:
-            end = min(cur + WINDOW, today)
-            try:
-                chunk = _get(sid, cur, end, sess)
-            except TransientError:
-                had_transient = True
-                break  # stop chunking this series; record transient and move on
-            if chunk is _INVALID:
-                # "Requisição inválida" 200 page that survived the retry budget.
-                had_invalid = True
-                cur = end + dt.timedelta(days=1)
-                time.sleep(0.2)
-                continue
-            if chunk is None:
-                # 404/400 -> no data for this window (legitimately empty).
-                cur = end + dt.timedelta(days=1)
-                time.sleep(0.2)
-                continue
-            had_data = True
-            for item in chunk:
-                d_str = item.get("data", "")
-                v_str = item.get("valor", "")
-                if not d_str or v_str in ("", None, "null"):
-                    continue
-                obs_date = _parse_bcb_date(d_str)
-                if obs_date is None or obs_date < start:
-                    continue
-                try:
-                    v = float(str(v_str).replace(",", "."))
-                except (ValueError, TypeError):
-                    continue
-                s_keys.append(series_key)
-                s_dates.append(obs_date)
-                s_vals.append(v)
-            cur = end + dt.timedelta(days=1)
-            time.sleep(0.2)
+        last_key = key = f"{label}:{sid}"
+        cycle.step(key, tally)
+        have = old.get(key, {})
         time.sleep(RATE)
-
-        if had_transient:
-            tally.transient_unit()  # -> partial; existing data for this series untouched
+        try:
+            got, why = _whole(sid, min(have, default=None), today, sess)
+        except TransientError as e:
+            if sid in REFUSED and not have:              # a failure here would leave only the next such number for a later pass
+                tally.empty_unit(f"{key}: {e}, nothing stored")
+            else:
+                tally.transient_unit(f"{key}: {e}")
             continue
-        # A series that ALREADY has on-disk history but now only returns the
-        # "Requisição inválida" 200 page (and got no data) is NOT a retired catalog
-        # entry — a previously-working series cannot legitimately become "invalid".
-        # That signature is the SGS throttle/overload page, so treat it as transient
-        # (-> partial, re-queued) rather than laundering it into a quiet no_change.
-        # This also routes a WHOLESALE throttle (every series serving the HTML page)
-        # to 'partial' instead of tripping the all-empty structural floor.
-        if had_invalid and not s_dates and last_max.get(sid) is not None:
-            tally.transient_unit()
+        if not got:
+            tally.missing_unit(SOURCE, key, why or "no value in the answer", bool(have))
             continue
-        # No transient: accumulate this series' rows and record its outcome.
-        keys.extend(s_keys); dates.extend(s_dates); vals.extend(s_vals)
-        if s_dates:
-            smax = max(s_dates)
-            prev = cursors.get(series_key)
-            if prev is None or smax > prev:
-                cursors[series_key] = smax
-            # A series that returned a 200 with real rows is a SUCCESSFUL sub-unit
-            # (data flowed), even if every row is at/below the stored boundary and the
-            # merge nets zero new rows. We mark it added_unit so it does NOT feed the
-            # all-empty structural floor in finalize() — otherwise a perfectly healthy
-            # idempotent re-run (every active series re-returns its boundary day, zero
-            # net-new) would have empty==attempted and wrongly raise DefinitiveError.
-            # The real net-new delta is reflected in obs (n) and the note via merge.
-            tally.added_unit(len(s_dates))
-        elif had_data:
-            # 200 returned a JSON list but it held no usable points in the window —
-            # a legitimately quiet tail for an active series. This is a successful
-            # fetch with no data; count empty (floor only trips if EVERY sub-unit is
-            # empty AND none added — i.e. a true wholesale outage).
-            tally.empty_unit()
+        lost = [d for d in have if d not in got]
+        if len(lost) > LACKS * len(have):
+            tally.transient_unit(f"{key}: the answer lacks {len(lost):,} of {len(have):,} stored days - not used")
+            continue
+        if have and max(have) not in got:
+            tally.transient_unit(f"{key}: our newest day {max(have)} is not in the answer - not used")
+            continue
+        if lost:
+            print(f"[{SOURCE}] {key}: {len(lost)} stored day(s) that the bank does not give now stay", flush=True)
+        diff = sorted(d for d, v in got.items() if have.get(d) != v)
+        if not diff:
+            tally.empty_unit(f"{key}: nothing changed")
+            continue
+        add = sum(d not in have for d in diff)
+        rows_new += add
+        keys += [key] * len(diff)
+        dates += diff
+        vals += [got[d] for d in diff]
+        changed[key] = diff[-1].isoformat()
+        cursors[key] = max(cursors.get(key, diff[-1]), max(got))
+        if add:
+            tally.added_unit(add, key)
         else:
-            # Every chunk was a 404/400 or a persistent invalid-sid page on a series
-            # with NO on-disk history -> a likely-retired/never-valid catalog entry,
-            # legitimately empty for this run.
-            tally.empty_unit()
+            tally.revised_unit(key)
+    cycle.step(None, tally)
+    if stopped:
+        cycle.defer_unvisited(tally, skip_failed=True)
+    if last_key:
+        save_rotation(out_dir, last_key)
 
-    last_obs = max(cursors.values()).isoformat() if cursors else (since or None)
-    series_cursors = {k: v.isoformat() for k, v in cursors.items()}
-
-    # Bookmark BEFORE the early return below: the series walked this tick were walked
-    # whether or not any of them yielded rows, and a quiet upstream must not pin the
-    # rotation to the same head forever.
-    if last_sid:
-        save_rotation(out_dir, last_sid)
-
-    if not vals:
-        # Nothing new fetched. finalize() decides honest status: 'partial' if any
-        # series transient-failed, DefinitiveError on a large all-empty window
-        # (wholesale outage), else 'no_change' reporting the REAL on-disk frontier.
-        return finalize(tally, before, last_obs, source=SOURCE,
-                        series_cursors=series_cursors)
-
-    new_tbl = pa.table({
-        "series_key": pa.array(keys, pa.string()),
-        "obs_date":   pa.array(dates, pa.date32()),
-        "value":      pa.array(vals, pa.float64()),
-    })
-
-    print(f"[{SOURCE}] merging {len(vals):,} obs from {done_series}/{len(order)} series "
-          f"({'PARTIAL sweep, rest in a later pass' if stopped_early else 'full sweep'})", flush=True)
-    n, maxd = merge.merge_and_write(path, new_tbl, mode="merge", dedup_keys=DEDUP)
-    # finalize() honors transient -> 'partial' even though rows were merged.
-    return finalize(tally, n, maxd or last_obs, source=SOURCE,
-                    series_cursors=series_cursors)
+    total = before
+    if vals:
+        print(f"[{SOURCE}] {len(changed)} of {len(order)} series changed: {rows_new:,} new rows, {len(vals) - rows_new:,} other values",
+              flush=True)
+        new = pa.table({"series_key": pa.array(keys, pa.string()), "obs_date": pa.array(dates, pa.date32()),
+                        "value": pa.array(vals, pa.float64())})
+        # every stored row and every new one must be there after the merge, or nothing is written
+        ratio = (before + rows_new - 0.5) / before if before else 0.97
+        blob.write_bytes_atomic(names, json.dumps(changed, sort_keys=True).encode())
+        left = True
+        total, _last = merge.merge_and_write(path, new, mode="merge", dedup_keys=DEDUP, min_ratio=ratio)
+    last = max(cursors.values()).isoformat() if cursors else (since or None)
+    # every series read and nothing new is a quiet pass, never "all sub-units empty"; a lost series is counted as missing
+    res = finalize(tally, total, last, source=SOURCE, series_cursors={k: v.isoformat() for k, v in cursors.items()},
+                   empty_window_floor=cycle.floor(tally, default=len(SERIES) if not tally.missing else 10))
+    cycle.settle(tally)                                  # after the merge: a visited series is a stored one
+    res.changed_keys = changed
+    if changed and res.status == "no_change":            # only the names of the stopped pass: their CSVs are still to be made
+        res.status = "ok"
+    if left:
+        blob.write_bytes_atomic(names, b"{}")
+    return res
