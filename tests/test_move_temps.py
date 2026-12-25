@@ -108,6 +108,13 @@ def test_a_process_that_has_ended_stops_this_tool_too(env, monkeypatch):
     assert env.run("--apply") == 2 and env.here() == {*TEMPS, *KEPT}
 
 
+def test_a_service_that_shows_no_command_line_passes_when_a_person_names_it(env, monkeypatch):
+    monkeypatch.setattr(T, "command_lines", lambda: [(4321, None)])
+    monkeypatch.setattr(T, "who", lambda pid: ("2026-12-24T10:00:00Z", "python.exe"))
+    assert env.run("--apply") == 2 and env.run("--apply", "--not-a-writer", "4321@2026-12-24T10:00:01Z") == 2 and env.here() == {*TEMPS, *KEPT}
+    assert env.run("--apply", "--not-a-writer", "4321@2026-12-24T10:00:00Z") == 0 and env.here() == {*KEPT}
+
+
 def sb3(env, age=0):
     """SB3: the two files of the switch are not there, the four marks are."""
     logs = env.t / "logs"

@@ -27,7 +27,13 @@ Nothing that is not on the list is touched. The whole list is refused when one r
                done is left alone, a file between two steps is finished.
 
 IT REFUSES: after the CUTOVER flag; while a program of the store runs, or while this cannot be told (looked at before
-each file, and again directly before the replace); a file that is not the signed version any more (VOID); an object on
+each file, and again directly before the replace). A PROCESS OF ANOTHER ACCOUNT (a service) shows no command line. Each
+program that writes a store is a python program, so a process with another name is no writer and is not asked. A python
+process with no command line, and a process with no name, can be a writer: it is named with its start and its parent, and
+the tool refuses until a person has read its command line (Task Manager as administrator) and names it:
+--not-a-writer PID@START. The start is in it because Windows gives a number again. "Secure System" has no name here and
+no command line for anybody: a process with no name that the Windows kernel started itself is not asked.
+IT REFUSES TOO: a file that is not the signed version any more (VOID); an object on
 R2 that is not the signed one; an ETag that proves nothing.
 The old files of cbs_nl, istat and statcan may wait below data/; those of the other stores must go to another place.
 data/_waiting is the crawlers' folder for NEW files, and the intake sends what is there. So it is the waiting place for
@@ -125,15 +131,22 @@ def ended(pid: int) -> bool:
         k.CloseHandle(h)
 
 
+KERNEL = 4 if os.name == "nt" else None     # the number of "System" on each Windows; no program of ours is started by it
+
+
 def command_lines() -> list:
-    """[(pid, command line or None)] of each python process but this one. None = it cannot be read."""
+    """[(pid, command line or None)] of each python process but this one. None = it cannot be read, or the process does not
+    even show its name. A process with another name is no writer, and none that the kernel started itself (see the head)."""
     import psutil                                                        # noqa: PLC0415
     out = []
     for p in psutil.process_iter(["pid", "name"]):
-        if p.info["pid"] == os.getpid() or not str(p.info["name"] or "").lower().startswith("py"):
+        name = str(p.info["name"] or "").lower()
+        if p.info["pid"] == os.getpid() or (name and not name.startswith("py")):
             continue
         try:
-            out.append((p.info["pid"], " ".join(p.cmdline())))
+            if not name and p.ppid() == KERNEL:
+                continue
+            out.append((p.info["pid"], (" ".join(p.cmdline()) or None) if name else None))
         except psutil.NoSuchProcess:
             continue
         except (psutil.Error, OSError):
@@ -141,16 +154,46 @@ def command_lines() -> list:
     return out
 
 
+def who(pid: int) -> tuple:
+    """(start as PID@START needs it, or None; a text for a person) of a process that does not show its command line."""
+    import psutil                                                        # noqa: PLC0415
+
+    def ask(f):
+        try:
+            return f()
+        except (psutil.Error, OSError):
+            return None
+    p = ask(lambda: psutil.Process(pid))
+    name, born, up = (ask(getattr(p, x)) if p else None for x in ("name", "create_time", "ppid"))
+    start = born and dt.datetime.fromtimestamp(int(born), dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    above = up and ask(lambda: psutil.Process(up).name())
+    return start, f"{name or 'no name'}, started {start or 'at a time that cannot be read'}, parent {up or '?'} {above or ''}".rstrip()
+
+
+def named(s: str) -> tuple:
+    """PID@START of --not-a-writer."""
+    m = re.fullmatch(r"(\d+)@(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ)", s)
+    if not m:
+        raise argparse.ArgumentTypeError(f"not PID@START, for example 4321@2026-12-24T10:00:00Z: {s!r}")
+    return int(m[1]), m[2]
+
+
 def writer(store: str, data: str, ended_ok=()) -> str | None:
-    """Why the store may be written now, else None. ended_ok: the numbers of processes that a person has looked at. Such a
-    number passes only while Windows says that the process has ended; one that runs is refused as each other."""
+    """Why the store may be written now, else None. ended_ok: what a person has looked at. A number passes only while Windows
+    says that the process has ended; one that runs is refused as each other. A pair (number, start) passes only while that
+    process does not show its command line; one that shows it is judged by it."""
     logs = os.path.join(os.path.dirname(os.path.abspath(data)), "logs")
     for n in LOCKS:
         if os.path.lexists(os.path.join(logs, n)):
             return f"logs/{n} is present (a writer runs)"
     for pid, line in command_lines():
         if line is None:
-            return f"the command line of python process {pid} cannot be read, so nobody can say what it writes"
+            start, text = who(pid)
+            if start and (pid, start) in ended_ok:
+                continue
+            return (f"the command line of process {pid} ({text}) cannot be read, so nobody can say what it writes"
+                    + (f". A person can read it in Task Manager as administrator. If it does not write this store: "
+                       f"--not-a-writer {pid}@{start}" if start else ""))
         if any(re.search(rf"(?<![A-Za-z0-9_]){m}(?![A-Za-z0-9_])", line) for m in PROGRAMS[store] + EVERY):
             gone = ended(pid)
             if gone and pid in ended_ok:
@@ -450,7 +493,8 @@ def run(a, client=None) -> int:
     refused = refused_versions(a.refused_versions, a.refused_versions_sha256) if "gus_dbw" in stores else frozenset()
     lock = one_at_a_time(out)
     try:
-        busy = [w for s in sorted(stores) if (w := writer(s, a.data, a.ended_ok))]
+        ok = [*a.ended_ok, *a.not_a_writer]
+        busy = [w for s in sorted(stores) if (w := writer(s, a.data, ok))]
         if a.apply:
             if busy:
                 raise K.Refused("; ".join(busy))
@@ -458,13 +502,13 @@ def run(a, client=None) -> int:
                 program_fixed(a.data, a.program_commit)
             room(rows, a.data, waiting)
         job = Job(client or K.open_client(("HeadObject", "GetObject") if a.apply else ("HeadObject",)), a.data, waiting,
-                  out, a.list_sha256, refused, a.ended_ok)
+                  out, a.list_sha256, refused, ok)
         res = {}
         for r in rows:
             try:
                 state, why = job.look(r)
                 if a.apply and state == "ready":
-                    why = writer(r["st"], a.data, a.ended_ok) or job.take(r)
+                    why = writer(r["st"], a.data, ok) or job.take(r)
                     state = "taken" if why == "taken" else "kept"
             except Exception as e:                                        # noqa: BLE001 - counted, the next file goes on
                 state, why = "kept", f"FAILED: {type(e).__name__} {K.error_code(e)}"
@@ -479,7 +523,8 @@ def run(a, client=None) -> int:
             "waiting": os.path.abspath(waiting), "program_commit": a.program_commit,
             "refused_versions_sha256": a.refused_versions_sha256,
             "refused_versions": sorted(f"{k} {e}" for k, e in refused), "counts": n, "files": res,
-            "unfinished_downloads": unfinished, "ended_ok": sorted(a.ended_ok), "apply_would_be_refused": busy,
+            "unfinished_downloads": unfinished, "ended_ok": sorted(a.ended_ok),
+            "not_a_writer": sorted(f"{p}@{t}" for p, t in a.not_a_writer), "apply_would_be_refused": busy,
             "gus_dbw_areas_that_owe_a_publish": owed})
         print(f"{mode}: {len(rows)} file(s) on the list; " + ", ".join(f"{k} {v}" for k, v in n.items())
               + f"; bytes of R2's copies {sum(r['_rsize'] for r in rows):,}")
@@ -510,6 +555,8 @@ def main(argv=None) -> int:
     ap.add_argument("--apply", action="store_true")
     ap.add_argument("--ended-ok", metavar="PID", type=int, action="append", default=[], help="a process that Windows calls ended and "
                     "whose command line a person has read: it cannot write this store. Again for each number")
+    ap.add_argument("--not-a-writer", metavar="PID@START", type=named, action="append", default=[], help="a process of another "
+                    "account whose command line a person has read as administrator: it does not write this store. Again for each")
     ap.add_argument("--program-commit", metavar="COMMIT")
     ap.add_argument("--refused-versions", metavar="TSV")
     ap.add_argument("--refused-versions-sha256", metavar="HEX")
