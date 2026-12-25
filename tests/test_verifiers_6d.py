@@ -58,7 +58,8 @@ DEFUSED = {"tools/_delete_statcan_r2.py", "tools/trim_bfs_corrupt_tail.py", "too
 # Runs only on GitHub, in updater-daily.yml, which T0 disables (t0_ready's ci-writers check).
 CI_ONLY = {"updater/send_digest.py"}
 # Names the cloud roads in order to REFUSE them (plan change 5).
-BY_DESIGN = {"tools/selfhost/cutover_hook.py"}
+# publish_bea_regional.py --live runs only where the switch mark is, and refuses a CSV store that is in the cloud.
+BY_DESIGN = {"tools/selfhost/cutover_hook.py", "tools/publish_bea_regional.py"}
 # Tools of the SOAK (the test worker econdl-api-soak in front of the self-hosted origin). No R2 call, no D1 call,
 # no local data written. The first two judge nothing of the cloud copy; the third uses production's bytes as its
 # reference.
