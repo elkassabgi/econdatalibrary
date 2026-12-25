@@ -42,7 +42,7 @@ import sys
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, ROOT)
 
-from core.licence_targets import Targets, csv_prefix, has_parquet, known_id, refuse_foreign, store_prefixes  # noqa: E402
+from core.licence_targets import Targets, has_parquet, known_id, refuse_foreign, served_prefixes, store_prefixes  # noqa: E402
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -75,18 +75,18 @@ def _retire(src: str, apply: bool, t: Targets) -> int:
     n_source = con.execute("SELECT COUNT(*) FROM source WHERE source_id=?", (src,)).fetchone()[0]
 
     # TERMINATED prefixes — the ':' urlencodes to %3A; the store dir ends with '/'.
-    cp, sps = csv_prefix(src), store_prefixes(src)
-    csv_keys = [k for k, _ in t.list(cp)]
+    cps, sps = served_prefixes(src), store_prefixes(src)
+    csv_keys = [k for cp in cps for k, _ in t.list(cp)]
     store_objs = t.store_objects(src)
     refuse_foreign(src, csv_keys + [k for k, _ in store_objs])
 
     where = "self-hosted" if t.selfhosted else "R2"
     print(f"{src}: catalog series={n_series:,} source_row={n_source}  "
           f"{where} csvs={len(csv_keys):,}  store objects={len(store_objs):,} (each is archived first)")
-    for p in (cp, *sps):
-        n = len(csv_keys) if p == cp else sum(k.startswith(p) for k, _ in store_objs)
+    for p in (*cps, *sps):
+        n = sum(k.startswith(p) for k in (csv_keys if p in cps else [k for k, _ in store_objs]))
         print(f"  {where} {p}*: {n:,}" + (" - deleted WITHOUT an archive copy: they can be made again from the archived parquet "
-                                          "files" if p == cp and n else ""))
+                                          "files" if p in cps and n else ""))
     no_parquet = csv_keys and not has_parquet(store_objs)
     if no_parquet:
         print(f"  REFUSED for --apply: {src} has {len(csv_keys):,} CSV(s) and no parquet file, so nothing could make them again")
@@ -143,7 +143,7 @@ def _retire(src: str, apply: bool, t: Targets) -> int:
             return 1
 
     # 4. purge (batched; every key re-checked against the terminated prefixes)
-    n = t.delete(csv_keys, (cp,))
+    n = t.delete(csv_keys, cps)
     print(f"  {where}: deleted {n:,} series CSV(s)")
     n = t.delete([k for k, _ in store_objs], sps)
     print(f"  {where}: deleted {n:,} store object(s)")

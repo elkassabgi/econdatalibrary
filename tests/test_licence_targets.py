@@ -836,3 +836,18 @@ def test_before_t0_the_only_copy_on_r2_needs_the_agreement_too(tmp_path, monkeyp
 def test_the_folder_of_the_notes_has_one_name():
     from updater import unrecorded
     assert unrecorded.R2_PREFIX == lt.UNRECORDED
+
+
+@pytest.mark.parametrize("tool, argv", [(retire_source, ["foo", "--apply"]),
+                                        (delist_source_rows, ["foo", "--purge-csv-prefix=", "--apply"])])
+def test_after_t0_a_removal_takes_the_files_by_year(live, tool, argv):
+    """A table that is too large for one CSV lies under year_files/<id>/ in the same store: a removal that left it there would
+    go on giving a removed source to its users."""
+    _tmp, _store, sb = live
+    keys = [f"year_files/{who}%3Abig/{rest}" for who in ("foo", "foo_direct") for rest in ("list.json", "20270101T000000Z/2020.csv")]
+    with catalog_path.writer_lock():
+        for k in keys:
+            sb.put_atomic(k, b"x")
+    assert tool.main(argv) == 0
+    assert sorted(sb.list_keys("year_files/")) == sorted(keys[2:])
+    assert sb.list_keys("series/") == ["series/foo_direct%3Aa.csv"]

@@ -894,5 +894,24 @@ if (-not $Only) {
     }
 }
 
+# THE FILES BY YEAR of the tables that are too large for one public file (tools/year_files.py --round). After the switch only.
+# Its own process with its own lock; it builds without the writer lock and takes that lock only to send one table.
+if (-not $Only) {
+    if ($selfHosted) {
+        $yearLog = Join-Path $logDir ('year_files_' + (Get-Date -Format 'yyyyMMdd_HHmmss') + '.log')
+        try {
+            $yearArgs = @('-u', '-B', 'tools\year_files.py', '--round', '--apply', '--max-hours', '2')
+            $prio = Enter-PassPriority $Priority
+            try {
+                $year = Start-Process -FilePath $pythonExe -ArgumentList $yearArgs -WorkingDirectory $repo -WindowStyle Hidden `
+                        -PassThru -RedirectStandardOutput $yearLog -RedirectStandardError ($yearLog + '.err')
+            } finally { Exit-PassPriority $prio }
+            Say ("files by year started: pid " + $year.Id + ", log " + $yearLog)
+        } catch {
+            Say ("FILES BY YEAR NOT STARTED: " + $_.Exception.Message)
+        }
+    }
+}
+
 Say ("done (updater rc=" + $rc + "). Full log: " + $log)
 exit $rc

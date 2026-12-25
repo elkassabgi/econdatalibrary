@@ -1,0 +1,6 @@
+{
+  "about": "Tables that users get in one file for each year (tools/year_files.py). A table that has one public file enters only when its entry in Source Changes is live. exception: one sentence that says which rows of the publisher are not in the files.",
+  "tables": {
+    "eurostat:migr_asyrescra": {}
+  }
+}

@@ -230,6 +230,12 @@ BROKEN = {
     "publish: other arguments": [("'tools\\publish_local_crawl.py', '--source'", "'tools\\other.py', '--source'")],
     "publish: arguments set again": [("$pub = Start-Process", "$pubArgs = @('-m', 'x')\n            $pub = Start-Process")],
     "publish: before the updater": _then(T.PUBLISH_START.replace("` ", "`\n")),
+    # the start of the files by year
+    "year: another program": [("-FilePath $pythonExe -ArgumentList $yearArgs", "-FilePath $other -ArgumentList $yearArgs")],
+    "year: it waits": [("-PassThru -RedirectStandardOutput $yearLog", "-Wait -PassThru -RedirectStandardOutput $yearLog")],
+    "year: other arguments": [("'tools\\year_files.py', '--round'", "'tools\\other.py', '--round'")],
+    "year: arguments of the publish round": [("-ArgumentList $yearArgs", "-ArgumentList $pubArgs")],
+    "year: before the updater": _then(T.YEAR_START.replace("` ", "`\n")),
 }
 
 
@@ -264,8 +270,10 @@ def test_a_harmless_change_of_the_real_launcher_passes(tmp_path, text):
 
 
 @needs_ps
-def test_the_publish_round_is_known_only_after_the_updater(tmp_path):
-    line = "$pubArgs = " + T.PUBLISH_ARGS[len("Equals "):] + "\n" + T.PUBLISH_START.replace("` ", "`\n") + "\n"
+@pytest.mark.parametrize("text", sorted(T.AFTER_UPDATER))
+def test_the_other_programs_are_known_only_after_the_updater(tmp_path, text):
+    name, args = T.AFTER_UPDATER[text]
+    line = f"${name} = " + args[len("Equals "):] + "\n" + text.replace("` ", "`\n") + "\n"
     p = tmp_path / "run.ps1"
     for src, ok in ((GOOD + line, True), (GOOD.replace(RUN, line + RUN), False), (HEAD + ASK + STOP + SET + BACK + line, False)):
         p.write_text(src)

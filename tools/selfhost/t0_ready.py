@@ -171,6 +171,10 @@ PUBLISH_START = ("Start-Process -FilePath $pythonExe -ArgumentList $pubArgs -Wor
                  "-PassThru -RedirectStandardOutput $pubLog -RedirectStandardError ($pubLog + '.err')")
 PUBLISH_ARGS = ("Equals @('-u', '-B', 'tools\\publish_local_crawl.py', '--source', 'all', '--round', '--apply', "
                 "'--max-hours', $pubHours)")
+# The third program, also only after the updater: the files by year of the tables that are too large for one public file.
+YEAR_START = PUBLISH_START.replace("$pub", "$year")
+YEAR_ARGS = "Equals @('-u', '-B', 'tools\\year_files.py', '--round', '--apply', '--max-hours', '2')"
+AFTER_UPDATER = {PUBLISH_START: ("pubArgs", PUBLISH_ARGS), YEAR_START: ("yearArgs", YEAR_ARGS)}
 # The only ways the launcher may start python itself; UPDATER_START is the one that runs the pass.
 PYTHON_CALLS = (r"& \$pythonExe (?:-m updater\.run --pu(?:ll|sh)-state|\$lister|\$gate(?: --until-block)?"
                 r"|\(Join-Path \$(?:PSScriptRoot '|repo 'tools\\)\w+\.py'\)(?: [^;|&()@]*)?)(?: 2>&1| 2>\$null)?")
@@ -282,8 +286,8 @@ def launcher(path: str = LAUNCHER) -> tuple[bool, str]:
             ok = name.lower() in known | funcs
             if name.lower() == "start-process":
                 ok = (text == UPDATER_START or text.startswith(UPDATER_START + " ")
-                      or text == PUBLISH_START and 0 < start < int(line)
-                      and [t for _, t in assigned.get("pubArgs", [])] == [PUBLISH_ARGS])
+                      or text in AFTER_UPDATER and 0 < start < int(line)
+                      and [t for _, t in assigned.get(AFTER_UPDATER[text][0], [])] == [AFTER_UPDATER[text][1]])
             elif name.lower() == "set-location":
                 ok = text == "Set-Location $repo"
         else:
@@ -323,8 +327,10 @@ def launcher(path: str = LAUNCHER) -> tuple[bool, str]:
 # Reviewed: 2026-12-24, rv_queue: the 22 new lines of PR 409, all after the lock is released. The updater still starts, with
 # the planned sources, and the script still ends with `exit $rc`; the new start is in a try with a catch.
 # Reviewed: 2026-12-24, round 40 of the T0 switch review (rv_switch/VERDICT.md): one comment changed, and it is true.
+# Reviewed: 2026-12-24, rv_queue round 274: the 19 new lines at the end, the start of the files by year. Only without -Only and
+# only after the switch, after the lock is released; nobody waits for it, and a failed start does not change the end code.
 LAUNCHER_REVIEWED = {
-    "run_local_heavy.ps1": "8938b317fbb459d6fe274311135e4443935fd4b8740f877fbba53b98a6c7a955",
+    "run_local_heavy.ps1": "7ac9aa0e3f14543f84f5d0d89231a9494a5121c324c3f2ac9f05695f16414577",
     "cadence_decision.ps1": "cb067adbf72a07521be356c10d0353953446f9f3ba11fa5c067d8bf1aabbbff2",
     "pass_priority.ps1": "a162790ce7689d73f17f2d0cfb7e9a3372f29ccfc0bcbd7f28df190fc8d5664e",
 }

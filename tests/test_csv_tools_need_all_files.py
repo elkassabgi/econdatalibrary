@@ -86,6 +86,8 @@ GIVES_NO_FILE_TO_A_CSV = {
     ("tools/derive_csv_bulk.py",
      "if os.path.isdir(cand) and any((f.endswith('.parquet') for _dp, _dn, fs in os.walk(cand) for f in fs)):"):
         "which of the two roots has the source",
+    ("core/year_files.py", "years = sorted((e[2:] for e in os.listdir(parts) if e.startswith('y=')))"):
+        "the parts that this build split the table into, in its own work folder; core.derive_csv names the store files",
 }
 
 

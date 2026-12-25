@@ -214,7 +214,7 @@ def test_every_lowering_is_one_wrapped_block_and_nothing_else_sets_a_class(tmp_p
     lowered child; and the runner never assigns .PriorityClass itself. With controls: a bare global lower (AR-427 m4),
     a bare lower before push-state (m6) and a direct class assignment must each break the count."""
     got = _counts(_param_probe(tmp_path))
-    n = len(LOWERED) + 1          # "Start-Process -FilePath $pythonExe" stands twice: the updater and the local publish
+    n = len(LOWERED) + 2          # "Start-Process -FilePath $pythonExe" stands three times: the updater, the local publish, the files by year
     assert got == {"ENTER_CALLS": n, "WRAPPED_TRIES": n, "CLASS_ASSIGNS": 0}, got
     src = open(RUNNER, encoding="utf-8-sig").read().replace("\r\n", "\n")
     anchors = {

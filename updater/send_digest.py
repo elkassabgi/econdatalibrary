@@ -462,6 +462,37 @@ def not_prepared_lines(beat) -> list:
     return out
 
 
+YEAR_FILES_WAIT_H = 48                  # a changed store file must be in the files by year inside this time
+
+
+def year_files_lines(beat, now: dt.datetime) -> list:
+    """What tools/year_files.py --round left undone. Nothing before the switch, when no server makes these files, and nothing
+    for an unreadable beat, which gus_dbw_beat_lines says already."""
+    if not isinstance(beat, dict) or "unreadable" in beat:
+        return []
+    s, head = beat.get("year_files"), "     files by year:"
+    if not isinstance(s, dict) or "unreadable" in s:
+        return [f"{head} ATTENTION the status could not be read: {str(s)[:120]}"]
+    if s.get("absent"):
+        return [f"{head} ATTENTION the program never ran on this server"] if s.get("cut_over") else []
+    try:
+        age, bad, late, wait = _age_h(s["measured_utc"], now), [], [], 0
+        for sid, t in sorted(s["tables"].items()):
+            wait += t["state"] == "owed"
+            if t["state"] == "failed":
+                bad.append(f"{sid}: {t.get('why')}")
+            elif t["state"] == "not marked":
+                bad.append(f"{sid}: its files are there, but its catalogue row or its old files could not be done ({t.get('held')})")
+            elif t["state"] == "owed" and _age_h(t["since"], now) > YEAR_FILES_WAIT_H:
+                late.append(f"{sid}, since {t['since']}" + (f" ({t['held']})" if t.get("held") else ""))
+    except (KeyError, TypeError, ValueError, AttributeError):
+        return [f"{head} ATTENTION the status has another form than expected"]
+    old = f" ATTENTION not checked for {age:.0f} h;" if age > YEAR_FILES_WAIT_H else ""
+    return ([f"{head}{old} {len(s['tables'])} table(s), {wait} wait(s) for new files, {len(bad)} failed"]
+            + [f"{head} ATTENTION failed: {x}" for x in bad]
+            + [f"{head} ATTENTION users get the numbers from before the last change of {x}" for x in late])
+
+
 def local_publish_lines(beat, now: dt.datetime) -> list:
     """What tools/publish_local_crawl.py --round sent of the locally crawled sources, and what waits for a person. From the
     workstation's beat only. An unreadable beat is already said by gus_dbw_beat_lines, so it gives no second line."""
@@ -1240,6 +1271,7 @@ def main() -> None:
     else:
         _gpub = gus_dbw_beat_lines(_beat, dt.datetime.now(dt.timezone.utc))
     _gpub = not_prepared_lines(_beat) + list(_gpub) + local_publish_lines(_beat, dt.datetime.now(dt.timezone.utc))
+    _gpub += year_files_lines(_beat, dt.datetime.now(dt.timezone.utc))
     # GIANT UNITS: computed once, rendered in both bodies (same reason as fp). An unreadable rule is SAID, never a
     # silently empty section: a desktop_lane: skip store does not refresh on the scheduled pass.
     try:

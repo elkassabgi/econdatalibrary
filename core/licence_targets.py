@@ -78,6 +78,16 @@ def csv_prefix(source: str) -> str:
     return "series/" + urllib.parse.quote(f"{source}:", safe="")
 
 
+SERVED = ("series/", "year_files/")      # what users download; after T0 these keys lie in the blob store, not in data/
+
+
+def served_prefixes(source: str, native_prefix: str = "") -> tuple[str, ...]:
+    """The TERMINATED prefixes of the files that users get of a source: its series CSVs, and the files by year of its tables
+    that are too large for one CSV (core/year_files.py). A removal takes both."""
+    plain_id(source)
+    return tuple(top + urllib.parse.quote(f"{source}:{native_prefix}", safe="") for top in SERVED)
+
+
 def removed_csv_prefixes() -> list[str]:
     """Every series-CSV prefix a post-T0 licence removal took out of the store, from the durable removal log
     (record_removal): each logged source's prefix, and any prefix a delisting named. A tool that could put an
@@ -119,7 +129,7 @@ def owner_of(key: str) -> str | None:
     parts = key.split("/")
     if {"", ".", ".."} & set(parts):
         return None
-    if parts[0] == "series" and len(parts) == 2:
+    if parts[0] == "series" and len(parts) == 2 or parts[0] == "year_files" and len(parts) > 2:
         name, colon, _rest = urllib.parse.unquote(parts[1]).partition(":")
         return name if colon else None
     if parts[:2] == ["_aqueduct", "unrecorded"] and len(parts) == 3:
@@ -205,7 +215,7 @@ class Targets:
                 if not r.get("IsTruncated"):
                     return out
                 tok = r.get("NextContinuationToken")
-        if prefix.startswith("series/"):
+        if prefix.startswith(SERVED):
             b = self._blobs()
             return [(k, b.size(k) or 0) for k in b.list_keys(prefix)]
         return self._list_files(prefix)
@@ -238,7 +248,7 @@ class Targets:
         if not self.selfhosted:
             self._write().copy_object(Bucket=BUCKET, CopySource={"Bucket": BUCKET, "Key": key}, Key=dst)
             return
-        if key.startswith("series/"):
+        if key.startswith(SERVED):
             self._blobs().copy(key, dst)                     # R2's copy_object keeps all of these (AR-153)
             return
         target = self._store_path(dst)
@@ -297,7 +307,7 @@ class Targets:
             return len(keys)
         dirs = set()
         for k in keys:
-            if k.startswith("series/"):
+            if k.startswith(SERVED):
                 self._blobs().delete(k)
             else:
                 p = self._store_path(k)

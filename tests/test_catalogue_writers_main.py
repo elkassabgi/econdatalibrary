@@ -190,7 +190,7 @@ LOCK_INSIDE_MAIN = {"tools/refresh_sec_edgar.py", "tools/selfhost/r888_licence_s
 # function takes write_session() itself, around its open, its write and its commit. It is no LIBRARY writer: those take no
 # lock, and their importers refuse after T0. {writer: the only files that may import it}. The rules are pinned by the
 # test_the_lock_inside_function_* tests below.
-LOCK_INSIDE_FUNCTION = {"updater/catalogue_marks.py": {"updater/orchestrate.py"}}
+LOCK_INSIDE_FUNCTION = {"updater/catalogue_marks.py": {"updater/orchestrate.py", "tools/year_files.py"}}
 
 
 # LIBRARY writers: a module (no __main__ block, no script body) whose FUNCTION opens the catalogue for write for
@@ -914,3 +914,56 @@ def test_the_lock_inside_function_run(t0, monkeypatch):
         con.close()
     mark = '{"no_values": "withheld"}'
     assert got == [("zz:1", mark, None, None), ("zz:2", mark, None, None), ("zz:3", None, "2001-12-31", "2002-12-31")]
+
+
+def _year_rows():
+    with cp.writer_lock():
+        con = cp.connect_path(cp.BUILD_PATH, write=True)
+        con.execute("CREATE TABLE series (series_id TEXT PRIMARY KEY, metadata TEXT, start_date TEXT, end_date TEXT)")
+        con.executemany("INSERT INTO series VALUES (?, '{\"a\": 1}', '2001-12-31', '2002-12-31')", [("zz:1",), ("zz:2",)])
+        con.commit()
+        con.close()
+
+
+def _year_row(sid):
+    con = cp.connect_path(cp.BUILD_PATH, write=False)
+    try:
+        return con.execute("SELECT metadata, start_date, end_date FROM series WHERE series_id=?", (sid,)).fetchone()
+    finally:
+        con.close()
+
+
+YEAR_DOC = {"value_start": "2020-01-01", "value_end": "2021-01-01"}
+
+
+def test_the_mark_of_the_year_files_holds_the_lock(t0, monkeypatch):
+    """tools/year_files.py set_mark RUN after T0. It is no writer of the set above: it opens the catalogue read-only, and
+    updater/catalogue_marks.py writes its row."""
+    from tools import year_files
+    assert "tools/year_files.py" not in {r for r, _p, _b in WRITERS}
+    _year_rows()
+    seen, real = [], cp.connect_path
+
+    def spy(path, **kw):
+        seen.append((kw.get("write"), cp._held is not None))
+        return real(path, **kw)
+    monkeypatch.setattr(cp, "connect_path", spy)
+    assert year_files.set_mark(cp.BUILD_PATH, "zz:1", YEAR_DOC) is True
+    assert seen == [(True, True)] and cp._held is None
+    assert _year_row("zz:1") == ('{"a": 1, "year_files": true}', "2020-01-01", "2021-01-01")
+    assert year_files.set_mark(cp.BUILD_PATH, "zz:1", YEAR_DOC) is False, "the row says it already"
+    with cp.writer_lock():
+        assert year_files.set_mark(cp.BUILD_PATH, "zz:2", YEAR_DOC) is True and cp._held is not None
+    with pytest.raises(Exception, match="not in the catalogue"):
+        year_files.set_mark(cp.BUILD_PATH, "zz:9", YEAR_DOC)
+    assert cp._held is None
+
+
+def test_planted_the_mark_of_the_year_files_without_the_lock_is_refused(t0, monkeypatch):
+    import contextlib
+    from tools import year_files
+    _year_rows()
+    monkeypatch.setattr(cp, "write_session", contextlib.nullcontext)       # the planted fault
+    with pytest.raises(cutover.CutoverRefused, match="single-writer lock"):
+        year_files.set_mark(cp.BUILD_PATH, "zz:1", YEAR_DOC)
+    assert _year_row("zz:1") == ('{"a": 1}', "2001-12-31", "2002-12-31")

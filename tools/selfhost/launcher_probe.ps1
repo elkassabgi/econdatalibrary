@@ -2,7 +2,7 @@
 # It PARSES the script with PowerShell's own parser and never runs a line of it. It only states facts; t0_ready.py
 # decides. Output, one fact per line, "|" apart (free text is always the last field):
 #   PARSE_ERRORS|n
-#   ASSIGN|variable|line|operator and right side     $selfHosted, $cutOut, $cutRc, $repo, $pythonExe, $srcArgs, $pubArgs
+#   ASSIGN|variable|line|operator and right side     $selfHosted, $cutOut, $cutRc, $repo, $pythonExe, $srcArgs, $pubArgs, $yearArgs
 #   STOP|line|True or False                          the "answer is not 0 or 1" test: True = its only way out is
 #                                                    a nonzero exit as its last statement, and it has no else
 #   BACKEND|branch|place|line|value                  every assignment to $env:AQUEDUCT_BACKEND
@@ -81,7 +81,7 @@ function Get-Place($Node) {
 }
 
 $names = @('selfHosted', 'cutOut', 'cutRc')
-$watched = $names + @('repo', 'pythonExe', 'srcArgs', 'pubArgs')
+$watched = $names + @('repo', 'pythonExe', 'srcArgs', 'pubArgs', 'yearArgs')
 $assigned = @{}          # the places where one of these variables is written by a plain assignment
 $backend = @{}
 foreach ($a in (Find-Node 'AssignmentStatementAst')) {

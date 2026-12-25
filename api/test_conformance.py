@@ -420,6 +420,9 @@ def test_year_files_give_the_answers_of_the_worker(store, tmp_path):
     import devserver
     with open(os.path.join(_REPO, "tests", "fixtures", "year_files_cases.json"), encoding="utf-8") as fh:
         doc = json.load(fh)
+    import year_answers
+    long = doc["long_name"]
+    assert year_answers.file_name(long["id"], long["file"]) == long["name"] and len(long["name"]) < 200
     big, one = doc["year_table"], doc["one_file"]
     cat = str(tmp_path / "with_year_table.db")
     shutil.copy(store["catalog"], cat)
