@@ -19,73 +19,17 @@ as the evidence. Never add or remove one without the measurement that justifies 
 REMOVED 2026-12-24, five tables: THJ05151, THJ05171, THJ05251, THJ05271, UTA04010. Each was loaded whole from the
 publisher again and compared with the stored rows (R2 store of the same day): every series, date and value is equal,
 with no row on one side only (2,828, 2,408, 2,688, 2,296 and 18,252 rows). What was flagged is what the publisher shows.
+
+REMOVED 2026-12-24, 29 tables, after a clean re-pull of each (R22): tools/rekey_hagstofa_tables.py replaced the table whole with
+the publisher's release on 2026-12-24 (294,742 rows; each write read back: the stored rows are exactly the release's).
+Three entries stay: SJA01101, SJA01102 and UTA06203, of which the store holds a small part.
 """
 
 QUARANTINE: dict[str, str] = {
-    'ICE:Atvinnuvegir:fyrirtaeki:launakostnadur:launakostnadur:VIN02091.px':
-        'E3 2026-10-24: 123 revised cells vs served; SPLICE 8.3% / 102',
     'ICE:Atvinnuvegir:sjavarutvegur:aflatolur:afli_manudir:SJA01101.px':
         'E3 2026-10-24: 894 revised cells vs served; SPLICE 25.1% / 889',
     'ICE:Atvinnuvegir:sjavarutvegur:aflatolur:afli_manudir:SJA01102.px':
         'E3 2026-10-24: 731 revised cells vs served; SPLICE 20.4% / 730',
-    'ICE:Efnahagur:fjaropinber:fjarmal_fraedsla:1_utgjold_fraedsla:THJ05611.px':
-        'E3 2026-10-24: 21 revised cells vs served; SPLICE 7.4% / 21',
-    'ICE:Efnahagur:fjaropinber:fjarmal_fraedsla:1_utgjold_fraedsla:THJ05614.px':
-        'E3 2026-10-24: 9 revised cells vs served; SPLICE 7.5% / 8',
-    'ICE:Efnahagur:fjaropinber:fjarmal_heilbr:THJ05511.px':
-        'E3 2026-10-24: 31 revised cells vs served; SPLICE 7.5% / 28; JUMP 4 of 60',
-    'ICE:Efnahagur:fjaropinber:fjarmal_heilbr:THJ05532.px':
-        'E3 2026-10-24: 29 revised cells vs served; JUMP 4 of 44',
-    'ICE:Efnahagur:fjaropinber:fjarmal_opinber:fjarmal_arsfj:THJ05811.px':
-        'E3 2026-10-24: 21 revised cells vs served; SPLICE 9.1% / 20',
-    'ICE:Efnahagur:fjaropinber:fjarmal_opinber:fjarmal_opinber:THJ05181.px':
-        'E3 2026-10-24: 28 revised cells vs served; SPLICE 9.1% / 26',
-    'ICE:Efnahagur:fjaropinber:fjarmal_rikissjods:THJ05221.px':
-        'E3 2026-10-24: 50 revised cells vs served; SPLICE 5.1% / 48',
-    'ICE:Efnahagur:fjaropinber:fjarmal_rikissjods:THJ05267.px':
-        'E3 2026-10-24: 0 revised cells vs served; JUMP 4 of 90',
-    'ICE:Efnahagur:fjaropinber:fjarmal_rikissjods:THJ05281.px':
-        'E3 2026-10-24: 28 revised cells vs served; SPLICE 9.4% / 26',
-    'ICE:Efnahagur:thjodhagsreikningar:fjarmalareikningar:fjarmalareikningar:THJ10001.px':
-        'E3 2026-10-24: 691 revised cells vs served; SPLICE 12.1% / 551',
-    'ICE:Efnahagur:thjodhagsreikningar:fjarmalareikningar:fjarmalareikningar:THJ10002.px':
-        'E3 2026-10-24: 138 revised cells vs served; SPLICE 6.2% / 132',
-    'ICE:Efnahagur:thjodhagsreikningar:fjarmunamyndun_fjarmunaeign:fjarmunamyndun:THJ03105.px':
-        'E3 2026-10-24: 155 revised cells vs served; SPLICE 6.2% / 155',
-    'ICE:Efnahagur:thjodhagsreikningar:fjarmunamyndun_fjarmunaeign:fjarmunamyndun_arsfj:THJ03111.px':
-        'E3 2026-10-24: 20 revised cells vs served; SPLICE 10.7% / 19',
-    'ICE:Efnahagur:thjodhagsreikningar:tekjuskipting:tekjuskipting:THJ06021.px':
-        'E3 2026-10-24: 18 revised cells vs served; SPLICE 5.0% / 18',
-    'ICE:Efnahagur:utanrikisverslun:1_voruvidskipti:01_voruskipti:UTA06003.px':
-        'E3 2026-10-24: 12 revised cells vs served; JUMP 14 of 506',
     'ICE:Efnahagur:utanrikisverslun:1_voruvidskipti:01_voruskipti:UTA06203.px':
         'E3 2026-10-24: 9 revised cells vs served; SPLICE 6.0% / 6',
-    'ICE:Samfelag:launogtekjur:2_lvt:2_arsfjordungstolur:LAU04109.px':
-        'E3 2026-10-24: 46 revised cells vs served; SPLICE 18.2% / 38',
-    'ICE:Samfelag:skolamal:2_grunnskolastig:0_gsNemendur:SKO02102.px':
-        'E3 2026-10-24: 1143 revised cells vs served; OFFSET 1143 of 1143; SPLICE 51.6% / 959; JUMP 306 of 2191',
-    'ICE:Samfelag:vinnumarkadur:vinnumarkadsrannsokn:2_arsfjordungstolur:VIN01206.px':
-        'E3 2026-10-24: 12 revised cells vs served; SPLICE 5.7% / 10',
-    'ICE:Umhverfi:1_natturufar:1_landlysing:UMH01111.px':
-        'E3 2026-10-24: 24 revised cells vs served; SPLICE 7.9% / 22; JUMP 3 of 28',
-    'ICE:Umhverfi:2_losunlofttegunda:1_losunlofttegunda_nir:UMH31101.px':
-        'E3 2026-10-24: 35 revised cells vs served; SPLICE 8.0% / 34; AR-381: vintage splice, LULUCF_WETLAND '
-        'CH4 2022 stored 37,746.48 vs publisher 667.09 (a 56x break at 2022/2023 the publisher does not have)',
-    'ICE:Umhverfi:2_losunlofttegunda:1_losunlofttegunda_nir:UMH31107.px':
-        'E3 2026-10-24: 25 revised cells vs served; SPLICE 97.9% / 22; JUMP 15 of 35; AR-381: category relabel, '
-        '2.A 2022 stored 1,871.92 vs publisher 0.94 (two categories in one series)',
-    'ICE:Umhverfi:2_losunlofttegunda:1_losunlofttegunda_nir:UMH31108.px':
-        'E3 2026-10-24: 118 revised cells vs served; SPLICE 8.4% / 112; JUMP 12 of 230',
-    'ICE:Umhverfi:2_losunlofttegunda:2_losunlofttegunda_aea:UMH31109.px':
-        'E3 2026-10-24: 67 revised cells vs served; SPLICE 18.7% / 22; JUMP 5 of 78',
-    'ICE:Umhverfi:2_losunlofttegunda:2_losunlofttegunda_aea:UMH31110.px':
-        'E3 2026-10-24: 72 revised cells vs served; SPLICE 18.2% / 67',
-    'ICE:Umhverfi:2_losunlofttegunda:2_losunlofttegunda_aea:UMH31118.px':
-        'E3 2026-10-24: 380 revised cells vs served; SPLICE 18.1% / 242; JUMP 13 of 428',
-    'ICE:Umhverfi:2_losunlofttegunda:2_losunlofttegunda_aea:UMH31119.px':
-        'E3 2026-10-24: 375 revised cells vs served; SPLICE 18.7% / 203; JUMP 20 of 405',
-    'ICE:Umhverfi:2_losunlofttegunda:3_losunlofttegunda_lrtap:UMH31220.px':
-        'E3 2026-10-24: 75 revised cells vs served; RESCALE x2 / 41 of 59; SPLICE 100.0% / 59',
-    'ICE:Umhverfi:2_losunlofttegunda:3_losunlofttegunda_lrtap:UMH31230.px':
-        'E3 2026-10-24: 256 revised cells vs served; RESCALE x2 / 127 of 177; SPLICE 100.0% / 177; JUMP 11 of 278',
 }

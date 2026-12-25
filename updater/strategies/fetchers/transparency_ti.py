@@ -4,13 +4,20 @@ License: CC BY 4.0 both ways. The earlier note here said "CC BY-ND 4.0 (TI)", wh
 TI's SITE-CONTENT licence with its DATASET licence — DATABASE_LICENSES_VERBATIM.md records the
 distinction verbatim and CONFIRMED: "the CPI and datasets are licensed under CC BY 4.0", while
 "Except where otherwise noted, this work is licensed under CC BY-ND 4.0" covers the rest of the
-site. So there is NO licensing reason to prefer OWID's copy; the choice is purely about which
-host answers. ~180 countries, annual, 2012-present.
+site. So there is NO licensing reason to prefer the older copy. ~180 countries, annual, 2012-present.
+
+TWO READS SINCE 2026-12-24. The copy at Our World in Data still ended in 2024, ten months after TI published
+CPI 2025. So the run now also reads the table that the Humanitarian Data Exchange (HDX, United Nations) publishes
+for the organisation Transparency International: every country and year since 2012, licence CC BY in its own record. Measured on
+that day: all 2,312 values of the copy are in it, none different; it alone has 2025 (182 countries). HDX wins
+where both have a value. The licence is read on every run: another one stops this read. Kosovo is KSV at TI and
+OWID_KOS in our ids; our id stays. A country that is new (Belize in 2025) needs a catalogue row before a page
+shows it. TI's own web host is not asked.
 Single grouped parquet clean_full/transparency_ti/transparency_ti.parquet, schema
 (series_key, obs_date, value) with series_key = "TI_CPI:cpi_score:{iso3}" and
 obs_date = Dec-31 of the survey year.
 
-Vintage: OWID's grapher CSV returns ALL years on every call, so a per-obs delta is
+Vintage: the max year of the copy AND the change time of the table at HDX. The CSV of the older copy returns ALL years on every call, so a per-obs delta is
 meaningless — a new edition = a newer max year. The OWID host serves the CSV
 dynamically (Last-Modified == request time, no ETag/Content-Length), so HEAD-based
 http_vintage is useless here. Instead we cheaply GET the small (~67KB) CSV and use
@@ -18,12 +25,17 @@ its MAX YEAR as the vintage token (registry vintage_signal: "max-year compare vs
 stored parquet; rewrite only if a newer year appears"). We re-fetch the whole table
 each time and MERGE (dedup series_key+obs_date, new wins on a CPI revision, never
 shrink). A 200 that parses 0 rows from a real body is a structural break.
+
+ONE OF THE TWO IN ANOTHER FORM: the good one goes in, the run is partial and names the other. finalize() raises on a
+structural break, and after the merge that would leave new rows in the store without a CSV: the next good run finds
+nothing new. So a break is structural only when neither read gave a value, and then nothing was written.
 """
 from __future__ import annotations
 import csv
 import datetime as dt
 import io
 import os
+import re
 
 import pyarrow as pa
 import requests
@@ -35,19 +47,17 @@ from ._vintage import UA
 
 # OWID mirrors TI CPI — confirmed working 2026-06 (reliably public, CC BY).
 #
-# THIS IS THE ONLY URL THIS FETCHER EVER USES, and the data therefore comes from Our World In
-# Data, not from transparency.org. The catalogue's citation said "Retrieved from
-# https://www.transparency.org/en/cpi" and "Retrieved from the official source" on all 182
-# rows; both were false and were corrected 2026-08-01 to name the actual path.
+# Until 2026-12-24 this was the only address, and the citation of the 182 catalogue rows names it (corrected
+# 2026-08-01). Since then the table at HDX is read too; the citation needs both names.
 URL = "https://ourworldindata.org/grapher/ti-corruption-perception-index.csv"
 
-# NOT A FALLBACK — NOTHING READS THIS. TI_CDN_TMPL is defined and never referenced, so the
-# comment calling it a fallback made the code read as though TI's own host were tried first or
-# at all. It is not. Probed 2026-08-01 with a browser-like User-Agent: CPI2024 returns 200,
-# while 2025/2023/2022 return 403, so re-sourcing direct from TI is FEASIBLE for at least the
-# current edition but needs an xlsx parser this module does not have. Left in place as the
-# starting point for that, labelled honestly.
-TI_CDN_TMPL = "https://files.transparencycdn.org/images/CPI{yr}-Results-and-trends.xlsx"
+# The record of the table at HDX: its licence, and the address and change time of its files.
+HDX = "https://data.humdata.org/api/3/action/package_show?id=global-corruption-perceptions-index"
+HDX_FILE = "global_cpi_all.csv"
+HDX_LICENCES = ("cc-by", "cc-by-igo")
+HDX_YEAR = 2025                              # the newest year of the table when this was written: it cannot go back
+MIN_COUNTRIES = 150                          # 182 in CPI 2025; far fewer is a changed table, not an edition
+OUR_CODE = {"KSV": "OWID_KOS"}
 SOURCE = "transparency_ti"
 DEDUP = ("series_key", "obs_date")
 
@@ -97,10 +107,57 @@ def _parse_owid_csv(data: bytes):
     return keys, dates, vals, max_year
 
 
+def _hdx_file():
+    """({"url", "at"}, None) of the table, or (None, why). Raises requests' errors."""
+    r = requests.get(HDX, headers=UA, timeout=60, allow_redirects=True)
+    if r.status_code != 200:
+        return None, f"HTTP {r.status_code}"
+    try:
+        p = r.json()["result"]
+        files = [x for x in p["resources"] if x["name"] == HDX_FILE]
+        licence, at, url = p["license_id"], files[0]["last_modified"], files[0]["url"]
+    except (ValueError, KeyError, IndexError, TypeError):
+        return None, "its record has another form"
+    if licence not in HDX_LICENCES:
+        return None, f"its licence is now {licence!r}: a person must look"
+    if not at or not str(url).startswith("https://data.humdata.org/"):
+        return None, "its record has another form"
+    return {"url": url, "at": at}, None
+
+
+def _parse_hdx(data: bytes) -> dict:
+    """{(code, year): score}. {} when the table is not what we know: another header, a code or a score that is none,
+    two scores for one country and year, or too few countries in its newest year."""
+    rows = csv.DictReader(io.StringIO(data.decode("utf-8-sig", errors="replace")))
+    if not {"iso3", "year", "score"} <= set(rows.fieldnames or []):
+        return {}
+    out: dict = {}
+    for row in rows:
+        code, year, score = ((row[c] or "").strip() for c in ("iso3", "year", "score"))
+        if not score:
+            continue
+        try:
+            y, v = int(year), float(score)
+        except ValueError:
+            return {}
+        k = (OUR_CODE.get(code, code), y)
+        if not re.fullmatch(r"[A-Z]{3}", code) or not 2012 <= y <= 2100 or not 0 <= v <= 100 or k in out:
+            return {}
+        out[k] = v
+    newest = max((y for _c, y in out), default=0)
+    return out if newest >= HDX_YEAR and sum(1 for _c, y in out if y == newest) >= MIN_COUNTRIES else {}
+
+
 def current_vintage(unit):
-    """Cheap probe: GET the small OWID CSV and return its max year as the vintage.
-    Changes iff a newer CPI edition appears. None if it can't be determined cheaply
+    """Cheap probe: the max year of the small CSV of the older copy, and the change time of the table at HDX.
+    Changes iff one of them moves. None if either can't be determined cheaply
     (the strategy then fetches anyway, which is safe)."""
+    try:
+        hdx, _why = _hdx_file()
+    except (requests.Timeout, requests.ConnectionError):
+        return None
+    if not hdx:
+        return None
     try:
         r = requests.get(URL, headers=UA, timeout=60, allow_redirects=True)
     except (requests.Timeout, requests.ConnectionError):
@@ -108,7 +165,7 @@ def current_vintage(unit):
     if r.status_code != 200 or len(r.content) < 200:
         return None
     _, _, _, max_year = _parse_owid_csv(r.content)
-    return f"owid:maxyear:{max_year}" if max_year is not None else None
+    return f"copy:maxyear:{max_year}|hdx:{hdx['at']}" if max_year is not None else None
 
 
 def _series_maxes(tbl):
@@ -123,6 +180,43 @@ def _series_maxes(tbl):
     return {k: v.isoformat() for k, v in out.items()}
 
 
+def _owid(tally, broken) -> dict:
+    """{(code, year): score} of the copy; a failure is counted, and the table of HDX still goes in."""
+    try:
+        r = requests.get(URL, headers=UA, timeout=120, allow_redirects=True)
+    except (requests.Timeout, requests.ConnectionError):
+        tally.transient_unit("copy")
+        return {}
+    if r.status_code in (429, 500, 502, 503, 504):
+        tally.transient_unit("copy")
+        return {}
+    keys, dates, vals = _parse_owid_csv(r.content)[:3] if r.status_code == 200 and len(r.content) >= 200 else ([], [], [])
+    if not keys:
+        broken.append("copy")          # 200 but parsed nothing -> schema break, not a quiet day
+        return {}
+    return {(k.rsplit(":", 1)[1], d.year): v for k, d, v in zip(keys, dates, vals)}
+
+
+def _hdx(tally, broken) -> dict:
+    """{(code, year): score} of the table at HDX."""
+    try:
+        found, why = _hdx_file()
+        if not found:
+            tally.transient_unit(f"HDX: {why}")
+            return {}
+        r = requests.get(found["url"], headers=UA, timeout=120, allow_redirects=True)
+    except (requests.Timeout, requests.ConnectionError):
+        tally.transient_unit("HDX: no answer")
+        return {}
+    if r.status_code != 200:
+        tally.transient_unit(f"HDX: HTTP {r.status_code}")
+        return {}
+    got = _parse_hdx(r.content)
+    if not got:
+        broken.append(f"HDX: {HDX_FILE} has another form")
+    return got
+
+
 def update(unit, since) -> Result:
     out_dir = config.source_dir(SOURCE)
     os.makedirs(out_dir, exist_ok=True)
@@ -130,26 +224,25 @@ def update(unit, since) -> Result:
     before = blob.row_count(path)
     tally = Tally()
 
-    try:
-        r = requests.get(URL, headers=UA, timeout=120, allow_redirects=True)
-    except (requests.Timeout, requests.ConnectionError):
-        tally.transient_unit()
+    broken: list = []                         # the reads whose answer has another form
+    scores = _owid(tally, broken)
+    scores.update(_hdx(tally, broken))        # TI's own table wins over the copy
+    for label in broken:
+        (tally.transient_unit if scores else tally.structural_unit)(label)
+    if not scores:
         return finalize(tally, before, None, source=SOURCE)
-    if r.status_code in (429, 500, 502, 503, 504):
-        tally.transient_unit()
-        return finalize(tally, before, None, source=SOURCE)
-    if r.status_code != 200 or len(r.content) < 200:
-        tally.structural_unit()
-        return finalize(tally, before, None, source=SOURCE)
+    rows = sorted(scores.items())
+    tbl = pa.table({"series_key": pa.array([f"TI_CPI:cpi_score:{c}" for (c, _y), _v in rows], pa.string()),
+                    "obs_date": pa.array([dt.date(y, 12, 31) for (_c, y), _v in rows], pa.date32()),
+                    "value": pa.array([v for _k, v in rows], pa.float64())})
 
-    keys, dates, vals, _ = _parse_owid_csv(r.content)
-    tbl = pa.table({"series_key": pa.array(keys, pa.string()),
-                    "obs_date": pa.array(dates, pa.date32()),
-                    "value": pa.array(vals, pa.float64())})
-    if tbl.num_rows == 0:
-        tally.structural_unit()  # 200 but parsed nothing -> schema break, not a quiet day
-        return finalize(tally, before, None, source=SOURCE)
-
-    n, md = merge.merge_and_write(path, tbl, mode="merge", dedup_keys=DEDUP)
-    tally.added_unit(max(0, n - before))
-    return finalize(tally, n, md, source=SOURCE, series_cursors=_series_maxes(tbl))
+    n, md, changed = merge.merge_and_write(path, tbl, mode="merge", whole=True, dedup_keys=DEDUP, report_changed_keys=True)
+    if n > before:
+        tally.added_unit(n - before)
+    elif changed:
+        tally.revised_unit("scores of earlier years")      # a corrected score adds no row and must reach the CSVs
+    else:
+        tally.empty_unit()
+    res = finalize(tally, n, md, source=SOURCE, series_cursors=_series_maxes(tbl))
+    res.changed_keys = changed
+    return res

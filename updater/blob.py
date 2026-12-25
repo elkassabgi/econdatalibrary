@@ -28,6 +28,7 @@ from __future__ import annotations
 import errno
 import hashlib
 import io
+import json
 import os
 import sys
 import threading
@@ -40,7 +41,7 @@ import pyarrow.parquet as pq
 
 from core.atomic import to_disk
 
-from .errors import StoreFileUnreadable
+from .errors import DefinitiveError, StoreFileUnreadable
 from .notes import STORE_UNREADABLE_NOTE
 
 # ---------------------------------------------------------------------------
@@ -225,7 +226,20 @@ def read_metadata(path: str):
     return pq.read_metadata(path)
 
 
+def refuse_twin_name(path: str) -> None:
+    """Raise when the disk has a file at `path` whose name differs only in capital letters.
+
+    R2 keeps "AL.parquet" and "Al.parquet" as two objects. A Windows disk opens the same file for both, so a write of the
+    second name would replace or extend the data of the first (WID lists the countries AL and Al, 2026-12-24)."""
+    if os.path.exists(path):
+        have, name = os.path.basename(os.path.realpath(path)), os.path.basename(path)
+        if have != name and have.lower() == name.lower():
+            raise DefinitiveError(f"NAME REFUSED: {name} and the stored {have} differ only in capital letters and are one file on "
+                                  "this disk; nothing was written")
+
+
 def write_table_atomic(path: str, table, compression: str = "zstd") -> None:
+    refuse_twin_name(path)
     os.makedirs(os.path.dirname(path), exist_ok=True)
     # Per-process+per-call unique temp name so two concurrent writers (different
     # runners/threads) can never clobber each other's in-progress temp file.
@@ -334,6 +348,7 @@ def write_bytes_atomic(path: str, data: bytes) -> None:
     """Atomic publish of a non-parquet sidecar, R2-routed (tmp + os.replace locally,
     single PUT on R2; the local file doubles as the scratch-store mirror, same
     contract as write_table_atomic)."""
+    refuse_twin_name(path)
     os.makedirs(os.path.dirname(path), exist_ok=True)
     tmp = f"{path}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp"
     try:
@@ -449,6 +464,7 @@ def commit_local_file(tmp_path: str, path: str) -> None:
     it, then under r2 the same single put_atomic of the file's bytes (so the object keeps a
     single-part ETag). Above _SINGLE_PUT_MAX_BYTES it streams a multipart upload instead.
     """
+    refuse_twin_name(path)
     _to_disk(tmp_path)
     for attempt in range(6):
         try:
@@ -633,6 +649,7 @@ class LocalBlob:
 
     def put_atomic(self, key: str, data: bytes, *, plain: bool = False) -> None:   # local files: bytes as given
         p = self._path(key)
+        refuse_twin_name(p)
         d = os.path.dirname(p)
         if d:
             os.makedirs(d, exist_ok=True)
@@ -655,6 +672,7 @@ class LocalBlob:
         p = self._path(key)
         if os.path.abspath(p) == os.path.abspath(src_path):
             return
+        refuse_twin_name(p)
         d = os.path.dirname(p)
         if d:
             os.makedirs(d, exist_ok=True)
@@ -1540,13 +1558,68 @@ def backup_store_object(path: str, backup_key: str) -> str:
     return dst
 
 
-def delete_store_object(path: str) -> None:
+# After T0, two JSON lines for each store file that was deleted on purpose, in the state folder. It is not the licence
+# removal log: a line there blocks a restore of ALL CSVs of its source (core.licence_targets.removed_csv_prefixes).
+STORE_DELETES = "store_deletes.jsonl"
+
+
+def _store_deletes_path() -> str:
+    from core.catalog_path import LIVE_STORE_ROOT                         # noqa: PLC0415 - as refuse_unless_live_checkout
+    return os.path.join(LIVE_STORE_ROOT, "data", "_aqueduct", STORE_DELETES)
+
+
+def _record_store_delete(rec: dict) -> None:
+    """One line, on the disk when this returns. Raises when it cannot be written."""
+    path = _store_deletes_path()
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "ab+") as fh:
+        at = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+        line = (json.dumps({"at": at, **rec}) + "\n").encode("utf-8")
+        if fh.seek(0, os.SEEK_END):
+            fh.seek(-1, os.SEEK_END)
+            if fh.read(1) != b"\n":                                       # the last line was cut: this one stands alone
+                line = b"\n" + line
+        fh.write(line)
+        fh.flush()
+        os.fsync(fh.fileno())
+
+
+def ended_store_deletes() -> list[dict]:
+    """The deletes that ended: the first line of each with "ended", the time of its second line. A delete without a second
+    line is not in the list, and a line that cannot be read counts as not there: both can only hide a delete, so a file
+    that is gone is then said to be gone without a record."""
+    path = _store_deletes_path()
+    if not os.path.exists(path):
+        return []
+    begun, out = {}, []
+    with open(path, encoding="utf-8", errors="replace") as fh:
+        for line in fh:
+            try:
+                rec = json.loads(line)
+                if rec["step"] == "begin":
+                    begun[rec["id"]] = rec
+                elif rec["step"] == "end":                    # without its beginning: a KeyError, as if it was not there
+                    out.append({**begun.pop(rec["id"]), "ended": rec["at"]})
+            except (ValueError, KeyError, TypeError):
+                continue
+    return out
+
+
+def delete_store_object(path: str, *, tool: str, reason: str) -> None:
     """Remove the store object at `path` (after a proved backup_store_object). Before T0 the R2 object, as the
-    tools did; after T0 the local file."""
+    tools did; after T0 the local file, between two lines in STORE_DELETES (file, size, sha256, tool, reason, UTC time): the
+    first is on the disk before the file goes, and if it cannot be written, or the file cannot be read, nothing is deleted.
+    updater/store_audit.py reads them: a DAMAGED file on its list that vanished without them stays in red."""
     from core import cutover                                              # noqa: PLC0415
     if not cutover.is_cut_over():
         r2 = R2Blob()
         r2.client.delete_object(Bucket=r2.bucket, Key=_path_to_key(path))
         return
     _refuse_store_change_without_the_lock(f"a delete of {path}")
+    name, this = _path_to_key(path), uuid.uuid4().hex
+    with open(path, "rb") as fh:
+        sha, size = hashlib.file_digest(fh, "sha256").hexdigest(), os.fstat(fh.fileno()).st_size
+    _record_store_delete({"step": "begin", "id": this, "file": name, "size": size, "sha256": sha, "tool": tool,
+                          "reason": reason})
     os.remove(path)
+    _record_store_delete({"step": "end", "id": this, "file": name})

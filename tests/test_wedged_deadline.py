@@ -381,17 +381,21 @@ def _layout(base):
 
 @pytest.fixture(scope="module")
 def owner(tmp_path_factory):
-    """A sleeping powershell.exe that the lock names: its own pid and start ticks, written by itself."""
+    """A sleeping powershell.exe that the lock names: its own pid and start ticks, written by itself. It writes them under
+    another name and then renames the file: while Set-Content has a file open, a read of it is refused, and an open read can
+    refuse Set-Content. So id.txt is there only when it is complete."""
     if WINPS is None:
         pytest.skip("no Windows PowerShell on this host (the live-lock check matches ProcessName 'powershell')")
     d = tmp_path_factory.mktemp("wedged_owner")
     idf = d / "id.txt"
-    cmd = ("$p = Get-Process -Id $PID; Set-Content -Path '" + str(idf).replace("'", "''") + "' -Encoding ascii "
-           "-Value ($PID.ToString() + ',' + $p.StartTime.ToUniversalTime().Ticks.ToString()); Start-Sleep 900")
+    new = str(d / "id.new").replace("'", "''")
+    cmd = ("$p = Get-Process -Id $PID; Set-Content -LiteralPath '" + new + "' -Encoding ascii "
+           "-Value ($PID.ToString() + ',' + $p.StartTime.ToUniversalTime().Ticks.ToString()); "
+           "Rename-Item -LiteralPath '" + new + "' -NewName 'id.txt'; Start-Sleep 900")
     proc = subprocess.Popen([WINPS, "-NoProfile", "-Command", cmd])
     try:
         for _ in range(300):
-            if idf.exists() and idf.read_text(encoding="ascii").strip():
+            if idf.exists():
                 break
             time.sleep(0.1)
         line = idf.read_text(encoding="ascii").strip()

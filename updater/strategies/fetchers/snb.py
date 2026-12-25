@@ -57,6 +57,7 @@ from ... import blob, config, merge
 from ...errors import TransientError
 from ..base import Result
 from ._common import Deadline, Tally, finalize
+from ._state_file import load_state
 
 SOURCE = "snb"
 SIDECAR = "_cube_publishdates.json"
@@ -172,13 +173,7 @@ def current_vintage(unit):
 
 
 def _load(out_dir) -> dict:
-    raw = blob.read_bytes(os.path.join(out_dir, SIDECAR))
-    if not raw:
-        return {}
-    try:
-        return json.loads(raw.decode("utf-8"))
-    except (ValueError, UnicodeDecodeError):
-        return {}
+    return load_state(out_dir, SIDECAR, SOURCE)
 
 
 def update(unit, since) -> Result:

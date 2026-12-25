@@ -402,6 +402,11 @@ white-space:nowrap;margin-left:.65rem}
     const host = bubble || addMsg('ai');
     const acts = document.createElement('div'); acts.className = 'acts';
     (data.offers || []).forEach((o) => {
+      if (o.warning) {
+        const w = document.createElement('div'); w.setAttribute('role', 'alert'); w.textContent = o.warning;
+        w.style.cssText = 'flex-basis:100%;background:#fffbeb;color:#7c5e10;border:1px solid #f0dfa8;border-radius:8px;padding:8px 10px;font-size:13px';
+        acts.appendChild(w);
+      }
       const b = document.createElement('button'); b.className = 'btn gold'; b.textContent = '⭳ ' + o.label;
       b.onclick = () => downloadOffer(o, b); acts.appendChild(b);
     });

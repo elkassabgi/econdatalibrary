@@ -100,13 +100,34 @@ def test_a_change_of_our_own_needs_no_link_and_says_that_it_is_ours(tmp_path):
 
 
 @pytest.mark.parametrize("patch,why", [
-    ({"own": False}, "`own` is"), ({"own": None}, "`own` is"), ({"own": "yes"}, "`own` is"),
+    ({"own": "fault", "status": "handled"}, "until it is repaired"), ({"own": "fault", "link": "https://x.org/n"}, "no publisher's"),
+    ({"own": "fault", "status": "announced"}, "until it is repaired"), ({"own": "Fault"}, "`own` is"), ({"own": False}, "`own` is"), ({"own": None}, "`own` is"), ({"own": "yes"}, "`own` is"),
     ({"link": "https://x.org/n"}, "no publisher's"), ({"link": ""}, "no publisher's"), ({"effect": ""}, "required"),
     ({"sources": ["nope"]}, "not registry sources"),
 ])
 def test_the_rules_for_an_entry_of_our_own(tmp_path, patch, why):
     with pytest.raises(SystemExit, match=why):
         _load(tmp_path, [{**OWN, **patch}])
+
+
+FAULT_IS_OURS = "The fault is in the copy of this library, not at the publisher."
+
+
+def test_a_fault_of_our_copy_is_not_called_a_change_that_we_made(tmp_path):
+    html = G.render_source_changes(_load(tmp_path, [{**OWN, "own": "fault", "status": "in_effect"}]))
+    assert FAULT_IS_OURS in html and SAYS_OURS not in html and "Publisher&rsquo;s notice" not in html
+    assert FAULT_IS_OURS not in G.render_source_changes(_load(tmp_path, [OWN, GOOD]))
+
+
+def test_the_notice_on_the_27_tables_of_cso_says_that_they_were_loaded_again():
+    """The first notice (own: fault) was a bridge to the repair. After it no entry may still call the tables incomplete."""
+    entries = [x for x in G.load_source_changes() if x["sources"] == ["cso"]]
+    assert not [x for x in entries if x.get("own") == "fault"]
+    e, = [x for x in entries if x.get("own") is True and x["change"].startswith("27 older tables")]
+    assert e["status"] == "handled" and "loaded the 27 tables again from CSO" in e["change"]
+    assert "We plan to load" not in e["effect"] and "download it again" in e["effect"]
+    names = e["effect"].split("The tables: ")[1].rstrip(".").split(", ")
+    assert len(names) == len(set(names)) == 27 and {"A0209", "B0209", "CD820", "NQQ34", "NQQ38"} <= set(names)
 
 
 def test_without_own_the_link_of_the_publisher_is_still_required(tmp_path):
@@ -135,3 +156,12 @@ def test_a_source_the_worker_refuses_is_not_publishable_and_not_named(tmp_path):
 def test_the_page_is_in_the_sitemap_list_and_linked_from_docs():
     assert ("source_changes.html", "weekly") in G.SITEMAP_EXTRA
     assert 'href="source_changes.html"' in G.render_docs()
+
+
+def test_the_moved_school_codes_of_iceland_are_on_the_page():
+    e = [x for x in G.load_source_changes() if "SKO02102" in x["change"]]
+    assert len(e) == 1 and e[0]["sources"] == ["hagstofa"] and e[0]["status"] == "handled"
+    with open(os.path.join(ROOT, "catalog", "site", "source_changes.html"), encoding="utf-8") as f:
+        page = f.read()
+    for words in ("(SKO02102; the link goes to the table)", "code 58 is the added school", "194 school codes moved up by one", "do not join it with the new one by school code", e[0]["link"]):
+        assert words in page

@@ -74,14 +74,14 @@ def test_a_filter_that_is_accepted_is_asked_once(publisher):
 def test_a_flow_that_is_really_gone_is_still_structural(publisher):
     """The gate must keep this red: the filter is too big and the whole dataset is refused."""
     publisher(None, None)
-    assert eurostat.fetch_flow("ef_x", {}, "2020-12-31", None) == (None, "structural")
+    assert eurostat.fetch_flow("ef_x", {}, "2020-12-31", None) == ({"why": "HTTP 413"}, "structural")
     assert len(publisher.urls) == 2
 
 
 def test_a_first_fetch_that_is_refused_is_not_asked_twice(publisher):
     """No stored date means no filter, so there is no other request to try."""
     publisher(None, None)
-    assert eurostat.fetch_flow("ef_x", {}, None, None) == (None, "structural")
+    assert eurostat.fetch_flow("ef_x", {}, None, None) == ({"why": "HTTP 413"}, "structural")
     assert len(publisher.urls) == 1
 
 
@@ -104,7 +104,7 @@ def test_a_400_is_reported_with_both_ends_and_never_answered_with_the_whole_data
 
 def test_a_404_is_structural_after_one_request(publisher):
     publisher(None, gzip.compress(WHOLE), refusal=404)
-    assert eurostat.fetch_flow("ef_x", {}, "2020-12-31", None) == (None, "structural")
+    assert eurostat.fetch_flow("ef_x", {}, "2020-12-31", None) == ({"why": "HTTP 404"}, "structural")
     assert len(publisher.urls) == 1
 
 

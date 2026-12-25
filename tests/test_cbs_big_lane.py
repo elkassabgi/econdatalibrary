@@ -9,7 +9,7 @@ import pyarrow.parquet as pq
 import pytest
 
 from jobs import ingest_cbs_nl as mod
-from tests.test_cbs_crawl_resume import _install, _rows, _state
+from tests.test_cbs_crawl_resume import _install, _rows, _state, cbs_stands_still  # noqa: F401 - the last is a fixture
 
 REV = "2026-12-01T02:00:00"
 LATER = "2026-12-20T02:00:00"
@@ -85,7 +85,7 @@ def test_what_the_lane_leaves_alone(d):
 def test_an_interrupted_big_pull_keeps_the_old_copy_and_is_resumed(d, monkeypatch):
     _hold(d, "BIG", 150)
     rows = {"P1": _rows("P1", 80), "P2": _rows("P2", 80, with_agg=True)}
-    _install(monkeypatch, rows, titles_ok=False, parts=["P1", "P2"])
+    _install(monkeypatch, rows, no_page_of="P2", parts=["P1", "P2"])
     mod.ingest_table("BIG", "t", d, REV, big_ok=True)
     s = _state(d, "BIG")
     assert s["obs"] == 150 and s["ckpt"] and s["ckpt"]["written"] == 80

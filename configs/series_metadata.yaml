@@ -21,13 +21,19 @@ _defaults:
 
 sources:
 
+  # ---- the values come through the energy dataset of Our World in Data ----
+  ei_statreview:
+    description_processing: "Retrieved from the energy dataset of Our World in Data, normalized to a long {series_key, obs_date, value} schema (annual values, dated 31 December), de-duplicated, and stored as zstd Parquet. Compiled and redistributed by the Elkassabgi Data Library."
+    citation_short: "Our World in Data, energy dataset (27 April 2026), from Energy Institute, Ember and other sources."
+    citation_long: "Our World in Data, energy dataset, version of 27 April 2026 (https://ourworldindata.org/energy), built from data of: Energy Institute (2025), Statistical Review of World Energy 2025, Energy Institute, London. Available online at: https://www.energyinst.org/statistical-review/home; Ember, Yearly Electricity Data (2026); U.S. Energy Information Administration, International Energy Data (2025); Etemad and Luciani, and U.S. Energy Information Administration, via The Shift Data Portal, Energy production from fossil fuels (2019), theshiftdataportal.org (CC BY-SA 3.0); Bolt and van Zanden, Maddison Project Database 2023; and population estimates of Our World in Data, based on Gapminder and the United Nations World Population Prospects 2024. Not every series uses every source. The Energy Institute data are for non-commercial use only. Ember, Maddison Project and Our World in Data: CC BY 4.0 (https://creativecommons.org/licenses/by/4.0/). Compiled and redistributed by the Elkassabgi Data Library."
+
   # ---- US macro / official statistics ----
   bls:
     description_key:
       - >-
-        Vintage rows: some flat-file surveys (e.g. CPI cu) carry multiple rows per
-        (series, date) across release vintages; ~96k (series, date) groups differ in
-        value (genuine revisions). Take the latest vintage unless you need a back-run.
+        BLS also publishes averages (period codes M13, Q05 and S01 to S03). They have no
+        date at BLS, so a series with monthly or quarterly values does not hold them here.
+        bls:table:<survey>:other has them when the catalogue lists it.
       - "Series ids follow the BLS scheme; the survey prefix (first 2 chars) selects the file."
     citation_short: "U.S. Bureau of Labor Statistics (BLS)."
     citation_long: >-
@@ -37,10 +43,10 @@ sources:
     description_key:
       - "NIPA aggregates are revised; the library stores the published value without a vintage axis (latest-known)."
       - >-
-        In the BEA regional tables (for example earnings and GDP by industry), a value of 0 in our file can be a figure that BEA does not show: withheld to protect confidential information, marked "(D)". BEA also publishes true zeros, and our file does not tell them apart. Check a 0 in BEA's own table before you use it, and do not add up series that contain a 0.
+        In the BEA regional tables (for example earnings and GDP by industry), a value of 0 in our file can be a figure that BEA does not show: withheld to protect confidential information, marked "(D)". A 0 can also stand for a figure that BEA marks in another way, for example as not available (NA), or that BEA had not published when we copied it. This can be so in any year. BEA also publishes true zeros, and our file does not tell them apart. The BEA tables on regions, international transactions, input-output, direct investment and multinationals, and GDP by industry are copies of June 2026: what BEA published or changed later is not in them, although this source shows a newer update date. Check a 0 in BEA's own table before you use it, and do not add up series that contain a 0.
     citation_short: "U.S. Bureau of Economic Analysis (BEA)."
     citation_long: >-
-      U.S. Bureau of Economic Analysis, National Income and Product Accounts. Retrieved from
+      U.S. Bureau of Economic Analysis. Retrieved from
       https://www.bea.gov. Compiled and redistributed by the Elkassabgi Data Library.
   fed_board:
     citation_short: "Board of Governors of the Federal Reserve System."
@@ -172,12 +178,57 @@ sources:
     citation_short: "Penn World Table (Feenstra, Inklaar & Timmer 2015)."
     citation_long: >-
       Feenstra, R. C., Inklaar, R., & Timmer, M. P. (2015). The Next Generation of the Penn
-      World Table. American Economic Review. Retrieved from https://www.rug.nl/ggdc/productivity/pwt.
-      Compiled and redistributed by the Elkassabgi Data Library.
+      World Table. American Economic Review. Retrieved from the deposit of the Penn World Table 11.0 at
+      DataverseNL (https://doi.org/10.34894/FABVLR). Compiled and redistributed by the Elkassabgi Data Library.
+  ggdc:
+    citation_short: "Groningen Growth and Development Centre (GGDC), University of Groningen - Maddison Project Database and Penn World Table."
+    citation_long: >-
+      Groningen Growth and Development Centre (GGDC), University of Groningen - Maddison Project Database and Penn World Table. Retrieved from https://www.rug.nl/ggdc/ (Maddison Project Database 2020, Penn World Table 10.0) and from the deposits of GGDC at DataverseNL (Maddison Project Database 2023, https://doi.org/10.34894/INZBF2; Penn World Table 11.0, https://doi.org/10.34894/FABVLR). Compiled and redistributed by the Elkassabgi Data Library.
+  yale_epi:
+    citation_short: "Environmental Performance Index (EPI) — Yale Center for Environmental Law & Policy."
+    citation_long: >-
+      Environmental Performance Index (EPI) — Yale Center for Environmental Law & Policy. Retrieved from https://epi.yale.edu and, for the 2024 edition, from the deposit of the EPI at Harvard Dataverse (https://doi.org/10.7910/DVN/ZLAHG0). Compiled and redistributed by the Elkassabgi Data Library.
+  gcb:
+    citation_short: "Global Carbon Budget, Global Carbon Project (lead: University of Exeter / P. Friedlingstein et al.)."
+    citation_long: >-
+      Global Carbon Budget, Global Carbon Project (lead: University of Exeter / P. Friedlingstein et al.). Retrieved from https://globalcarbonbudget.org/ and, for the series with fossil_flat in their id, from the deposit of the Global Carbon Project at Zenodo (https://doi.org/10.5281/zenodo.5569234). Compiled and redistributed by the Elkassabgi Data Library.
+  gppd:
+    citation_short: "World Resources Institute — Global Power Plant Database."
+    citation_long: >-
+      World Resources Institute — Global Power Plant Database. Retrieved from the GitHub repository of the World Resources Institute (https://github.com/wri/global-power-plant-database). Compiled and redistributed by the Elkassabgi Data Library.
+  swiid:
+    citation_short: "Standardized World Income Inequality Database (SWIID), Frederick Solt."
+    citation_long: >-
+      Standardized World Income Inequality Database (SWIID), Frederick Solt. Retrieved from the GitHub repository of Frederick Solt (https://github.com/fsolt/swiid). Compiled and redistributed by the Elkassabgi Data Library.
+  vdem:
+    citation_short: "V-Dem (Varieties of Democracy), University of Gothenburg."
+    citation_long: >-
+      V-Dem (Varieties of Democracy), University of Gothenburg. Retrieved from the GitHub repository of the
+      V-Dem Institute (https://github.com/vdeminstitute/vdemdata). Compiled and redistributed by the Elkassabgi Data Library.
+  gpi:
+    citation_short: "Institute for Economics & Peace (IEP) — Global Peace Index."
+    citation_long: >-
+      Institute for Economics & Peace (IEP) — Global Peace Index. Retrieved from the public release files of the
+      Institute at https://www.economicsandpeace.org. Compiled and redistributed by the Elkassabgi Data Library.
+  gti:
+    citation_short: "Institute for Economics & Peace (IEP) — Global Terrorism Index."
+    citation_long: >-
+      Institute for Economics & Peace (IEP) — Global Terrorism Index. Retrieved from the public release files of the
+      Institute at https://www.economicsandpeace.org. Compiled and redistributed by the Elkassabgi Data Library.
+  ppi:
+    citation_short: "Institute for Economics & Peace (IEP) — Positive Peace Index."
+    citation_long: >-
+      Institute for Economics & Peace (IEP) — Positive Peace Index. Retrieved from the public release files of the
+      Institute at https://www.economicsandpeace.org. Compiled and redistributed by the Elkassabgi Data Library.
+  etr:
+    citation_short: "Institute for Economics & Peace (IEP) — Ecological Threat Report."
+    citation_long: >-
+      Institute for Economics & Peace (IEP) — Ecological Threat Report. Retrieved from the public release files of the
+      Institute at https://www.economicsandpeace.org. Compiled and redistributed by the Elkassabgi Data Library.
   ember:
     citation_short: "Ember."
     citation_long: >-
-      Ember (electricity data). Retrieved from https://ember-energy.org. Compiled and
+      Ember (electricity data, global release files). Retrieved from https://ember-energy.org. Compiled and
       redistributed by the Elkassabgi Data Library.
   defillama:
     citation_short: "DefiLlama."

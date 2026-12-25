@@ -183,6 +183,15 @@ def _doc(state):
     return {"day": "2027-01-05", "started": started, "parts": [_part("health gate", state)] if state else []}
 
 
+def _good_beat(hours_old=0, bad=0):
+    """A beat of a workstation whose store audit has just looked at each file."""
+    now = dt.datetime.now(UTC)
+    at = now.isoformat(timespec="seconds")
+    look = {"good": at, "tried": at, "seen": 3, "read": 3, "held": 0, "minutes": 0.1, "error": ""}
+    return {"utc": (now - dt.timedelta(hours=hours_old)).isoformat(),
+            "store_audit": {"since": at, "looks": {"daily": look, "weekly": look}, "bad": bad, "strange": 0, "damaged": {}, "held": 0}}
+
+
 def _first_lists(out):
     """The first list of each body: the text's !! rows, and the table under the HTML heading."""
     text = "\n".join(l for l in out["t"].splitlines() if l.startswith("  !! "))
@@ -205,7 +214,7 @@ def test_a_source_whose_runs_are_ok_and_that_fails_the_gate_is_in_the_first_list
 
 def test_a_gate_that_passed_gives_no_row(flag, monkeypatch):
     _verdict(flag, {"source": "ecb", "health": "OK"})
-    assert _first_lists(_report(flag, monkeypatch, _doc("ok"), {"utc": "x"})) == ("", "")
+    assert _first_lists(_report(flag, monkeypatch, _doc("ok"), _good_beat())) == ("", "")
 
 
 @pytest.mark.parametrize("state,word", [("hung", "hung"), ("unmeasured", "unmeasured"), (None, "no result")])
@@ -285,7 +294,7 @@ def test_the_backup_is_in_the_first_list_of_both_bodies_when_it_is_red(flag, mon
 
 
 def test_a_good_backup_has_one_calm_line_and_no_row(flag, monkeypatch):
-    out = _report(flag, monkeypatch, _doc("ok"), {"utc": "x"})
+    out = _report(flag, monkeypatch, _doc("ok"), _good_beat())
     assert "Nightly backup: calm" in out["t"] and "Nightly backup: calm" in out["h"]
     assert _first_lists(out) == ("", "")
 
@@ -326,6 +335,21 @@ def test_the_baci_row_is_empty_only_when_all_is_right(monkeypatch):
     assert sd.baci_attention_rows(None) == [], "before T0 it is not asked"
     monkeypatch.delattr(cepii_baci, "texts_problem")
     assert "missing" in sd.baci_attention_rows(DOC)[0][3], "a missing function is said, not silent"
+
+
+@pytest.mark.parametrize("what, word", [("calm", ""), ("audit", "OF OUR OWN STORE CANNOT BE READ"), ("no audit", "says nothing of the audit"),
+                                        ("old", "3 h old"), ("own row", "the backup did not run")])
+def test_the_store_audit_and_our_own_rows_each_make_the_mail_red_alone(flag, monkeypatch, healthy_values, what, word):
+    beat = _good_beat(hours_old=3 * (what == "old"), bad=int(what == "audit"))
+    if what == "no audit":
+        del beat["store_audit"]
+    monkeypatch.setattr(sd, "selfhost_lines", lambda *a: [])            # the passes, the checks and the swap have their own tests
+    _verdict(flag, {"source": "ecb", "health": "OK"})
+    row = [("nightly backup", "RED", None, "the backup did not run")] if what == "own row" else []
+    out = _report(flag, monkeypatch, _doc("ok"), beat, backup=(row, "  Nightly backup: calm"))
+    assert (": OK" in out["s"]) == (what == "calm") and ("ATTENTION" in out["s"]) == (what != "calm"), out["s"]
+    for body in (out["t"], out["h"]):
+        assert word in body
 
 
 def test_before_t0_the_report_has_no_such_section_and_returns_none(tmp_path, monkeypatch):

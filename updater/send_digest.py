@@ -529,6 +529,13 @@ def gus_dbw_beat_lines(beat, now: dt.datetime) -> list:
         return [GUS_DBW_UNKNOWN.format(why="the workstation has no gus_dbw store directory")]
     return gus_dbw_summary_lines(g, now)
 
+
+def crawler_stops_mail_lines(beat) -> list:
+    """A crawler of the workstation that ends at each start. An unreadable beat is already said by the lines after it."""
+    from tools.guard_heartbeat import crawler_stop_lines     # noqa: PLC0415 - one text for the check and the mail
+    return ["     ATTENTION " + x for x in crawler_stop_lines(beat)]
+
+
 LOCAL_PUBLISH_OLD_H = 48.0     # the desktop pass is due about once a day
 LOCAL_PUBLISH_RUN_H = 9.0      # longer than its limit (6 h) and the time after which a hanging run is ended (2 h)
 
@@ -588,7 +595,8 @@ def local_publish_lines(beat, now: dt.datetime) -> list:
                    f"{new.get('refused_n', 0)}" + (f" - ATTENTION {why}" if why else ""))
         if s.get("refused_n"):
             out.append(f"     {src}: ATTENTION {s['refused_n']} table(s) wait for a person: "
-                       + "; ".join(f"{t}: {w}" for t, w in s["refused"].items()))
+                       + "; ".join(f"{t}: {w}" for t, w in s["refused"].items())
+                       + ("; and " + ", ".join(map(str, s["refused_more"])) if s.get("refused_more") else ""))
         if s.get("held_n"):
             out.append(f"     {src}: {s['held_n']} table(s) could not be taken this time: " + ", ".join(s["held"]))
         for key, text in (("failed", "table(s) failed"), ("half_done", "table(s) with an upload that is not proved"),
@@ -889,6 +897,26 @@ def key_form_lines(rows, now, live=()) -> list:
         f"     {sid}{'' if sid in live else ' (not live)'}: {' '.join(h['text'].split())}" for sid, h in held] + [""]
 
 
+PART_NOTES_OLD_H = 6                 # the check runs in the same job, minutes before the mail
+PART_NOTES_NAMED = 10
+
+
+def part_notes_lines(path: str, now) -> list:
+    """The mail's lines on the notes "we hold only a part of this table", from the result of tools/check_part_notes.py: one line,
+    and the false ones by name. No result, or an old one, is SAID: that is not "every note is true"."""
+    try:
+        with open(path, encoding="utf-8") as f:
+            res = _json.load(f)
+        first, *rest = res["lines"]
+        age_h = (now - _dt.datetime.fromisoformat(res["at"].replace("Z", "+00:00"))).total_seconds() / 3600
+    except Exception:                                                 # noqa: BLE001 - a section, not the run
+        return ["  part notes: NOT MEASURED; the check wrote no result in this run, or it cannot be read", ""]
+    if age_h > PART_NOTES_OLD_H:
+        return [f"  part notes: NOT MEASURED; the last result is {age_h:.0f} h old", ""]
+    more = [f"    ... and {len(rest) - PART_NOTES_NAMED} more (the log of the step has all)"] if len(rest) > PART_NOTES_NAMED else []
+    return ["  " + line for line in [first, *rest[:PART_NOTES_NAMED]]] + more + [""]
+
+
 def read_guard_beat(timeout_s: float = GUARD_BEAT_READ_S):
     """The workstation's guard beat (tools/guard_heartbeat.py --publish), or {"unreadable": why}. Before T0 from R2;
     after it from the self-hosted store, where --publish then writes it (the R2 client refuses every call after T0:
@@ -1120,6 +1148,32 @@ def list_renewal_lines(beat, now) -> list:
         return [f"  publishers' lists: could not be rendered ({type(e).__name__}), new tables are unknown (ATTENTION)", ""]
 
 
+def store_audit_lines(beat, now, managed=None, gated=None, after_t0=False) -> tuple:
+    """(for the red box, for the list) of updater/store_audit.py. ([], []) without a beat (the swap section names an unreadable
+    one), and before T0 for a beat of a machine that does not have the audit yet. After T0 a beat that does not have it, and one
+    older than GUARD_BEAT_OLD_H, are red: nobody knows then if a file is damaged. managed and gated: see mail_lines. Never raises."""
+    if not isinstance(beat, dict) or "unreadable" in beat:
+        return [], []
+    if "store_audit" not in beat:
+        return (["Our own store files: the workstation beat says nothing of the audit, so damage is unknown."] if after_t0 else []), []
+    old = []
+    if after_t0:
+        try:
+            made = _dt.datetime.fromisoformat(str(beat.get("utc")).replace("Z", "+00:00"))
+            age_h = (now - (made if made.tzinfo else made.replace(tzinfo=_dt.timezone.utc))).total_seconds() / 3600
+        except (ValueError, TypeError):
+            age_h = None
+        if age_h is None or age_h > GUARD_BEAT_OLD_H:
+            old = ["Our own store files: the workstation beat is " + ("undated" if age_h is None else f"{age_h:.0f} h old")
+                   + ", so damage that was found after it is not known here."]
+    try:
+        from updater.store_audit import mail_lines                        # noqa: PLC0415
+        red, lines = mail_lines(beat["store_audit"], now, managed, gated)
+        return old + red, lines
+    except Exception as e:                                                # noqa: BLE001 - a section, not the run
+        return [*old, f"Our own store files: the record of the audit could not be rendered ({type(e).__name__}), damage is unknown."], []
+
+
 FALLBACK_ROUTE_HEAD = ("  ran on a fallback route - the NEWEST RECORDED pass of each unit below says so. The time is "
                        "that pass's own (UTC): it is a pass of this mail's run only if that time is inside this run.")
 # runs rows that record no pass of the unit's fetcher: orchestrate writes `locked` when another run holds the
@@ -1132,6 +1186,8 @@ FALLBACK_NOT_A_PASS = ("locked", "window_stopped", "running")
 # listed - the unit itself may not run again for a month, and its row would stand in each mail until then.
 TABLES_GONE_HEAD = "  tables that left a publisher's file (we still serve their last content):"
 TABLES_GONE_H = 36
+NOT_WHOLE_HEAD = ("  tables that we do not hold whole - a load is needed, no pass repairs them (only the tables that the newest "
+                  "recorded pass asked are counted; the time is that pass's own, UTC):")
 
 
 def tables_gone_lines(runs, shown, mark, now) -> list:
@@ -1436,7 +1492,7 @@ def main(selfhost=None):
         _gpub = gus_dbw_publish_lines(crawl_out.out_dir("gus_dbw"), dt.datetime.now(dt.timezone.utc))
     else:
         _gpub = gus_dbw_beat_lines(_beat, dt.datetime.now(dt.timezone.utc))
-    _gpub = not_prepared_lines(_beat) + list(_gpub) + local_publish_lines(_beat, dt.datetime.now(dt.timezone.utc))
+    _gpub = crawler_stops_mail_lines(_beat) + not_prepared_lines(_beat) + list(_gpub) + local_publish_lines(_beat, dt.datetime.now(dt.timezone.utc))
     # RELEASE WATCH (updater/release_watch.py, phase 1: the unctad trio): computed ONCE from the beat and this run's
     # state.db (read-only), rendered in both bodies; its per-unit verdict also rides on the stuck alarm's lines.
     _relw = release_watch_view(_beat, STATE, _gated_ids(), dt.datetime.now(dt.timezone.utc))
@@ -1523,6 +1579,7 @@ def main(selfhost=None):
                                {e["source_id"] for e in (_entries or []) if e.get("live")}) + _csvq
     except Exception as _ke:                                          # noqa: BLE001
         _csvq = [f"  key form holds: could not be read ({type(_ke).__name__})", ""] + _csvq
+    _csvq = _csvq + part_notes_lines(os.path.join(os.path.dirname(STATE), "part_notes.json"), dt.datetime.now(dt.timezone.utc))
 
     _seen, _paused_ids = {r[0] for r in rows}, set()
     # PAUSED ON PURPOSE: computed once, rendered in both bodies. Their state rows are frozen at the last run, so an
@@ -1638,9 +1695,10 @@ def main(selfhost=None):
     try:
         if _hist_err:
             raise _hist_err
-        from updater.notes import FALLBACK_USED_NOTE, TABLES_GONE_NOTE  # noqa: PLC0415
+        from updater.notes import FALLBACK_USED_NOTE, NOT_WHOLE_NOTE, TABLES_GONE_NOTE  # noqa: PLC0415
         _fbroute = fallback_route_lines(_hist, _shown, FALLBACK_USED_NOTE)
         _fbroute += tables_gone_lines(_hist, _shown, TABLES_GONE_NOTE, dt.datetime.now(dt.timezone.utc))
+        _fbroute += fallback_route_lines(_hist, _shown, NOT_WHOLE_NOTE, head=NOT_WHOLE_HEAD, width=600)
     except Exception as _fe:                                          # noqa: BLE001
         _fbroute = [f"  fallback routes: could not be read ({type(_fe).__name__}) - whether a unit ran on a "
                     f"fallback route is unknown this morning", ""]
@@ -1676,6 +1734,8 @@ def main(selfhost=None):
         _damage, _csvq = _damage + _unbooked, _unread + _csvq
     except Exception as _ue:                                          # noqa: BLE001
         _csvq = [f"  notes of passes that ended early: could not be read ({type(_ue).__name__})", ""] + _csvq
+    _audit_red, _audit = store_audit_lines(_beat, dt.datetime.now(dt.timezone.utc), managed, _gated_ids(), selfhost is not None)
+    _damage = _damage + _audit_red
     # a pass that did not run, or a check that did not answer, is never "OK" (after T0 nothing else would say it)
     own_rows = backup_rows + baci_attention_rows(selfhost) + limit_rows
     healthy = (run_status.lower() == "success" and not bad and state_err is None and not own_rows and not _damage and not _vword
@@ -1857,7 +1917,7 @@ def main(selfhost=None):
     lines += _lwatch
     # LISTS OF THE PUBLISHERS (2026-12-24): tables that they have and we do not, and how old each list is
     _lists = list_renewal_lines(_beat, dt.datetime.now(dt.timezone.utc))
-    lines += _lists
+    lines += _lists + _audit
     if _fbroute:
         lines += _fbroute
     lines += _noconn                            # [] when every publisher takes the connection
@@ -1984,6 +2044,8 @@ def main(selfhost=None):
     if _lists:                                  # the same lines as the text body
         notes_html += _note("<br>".join(f"<b style='color:{red};'>{esc(l.strip())}</b>" if "(ATTENTION)" in l
                                         else esc(l.strip()) for l in _lists if l.strip()))
+    if _audit:
+        notes_html += _note("<br>".join(esc(l.strip()) for l in _audit if l.strip()))
     if _rest:
         notes_html += _note("<br>".join(esc(l.strip()) for l in _rest if l.strip()))
     if _newf:

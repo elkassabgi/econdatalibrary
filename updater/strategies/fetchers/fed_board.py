@@ -65,6 +65,7 @@ from ...errors import TransientError
 from ..base import Result
 from ._common import Deadline, Tally, merge_cursors
 from ._csv_pending import CsvPending, csvs_wait
+from ._state_file import load_state
 from jobs import ingest_fed_board as ig     # reuse discovery + downloader + production parser
 
 SOURCE = "fed_board"
@@ -159,13 +160,7 @@ def current_vintage(unit):
 
 
 def _load(out_dir) -> dict:
-    raw = blob.read_bytes(os.path.join(out_dir, SIDECAR))
-    if not raw:
-        return {}
-    try:
-        return json.loads(raw.decode("utf-8"))
-    except (ValueError, UnicodeDecodeError):
-        return {}
+    return load_state(out_dir, SIDECAR, SOURCE)
 
 
 def _save(out_dir, data) -> None:
@@ -196,11 +191,11 @@ def update(unit, since) -> Result:
     os.makedirs(out_dir, exist_ok=True)
     os.makedirs(ig.OUT, exist_ok=True)
 
+    sidecar = _load(out_dir)
     rels = _releases()
     if not rels:
         raise TransientError("fed_board: DDP release discovery returned nothing")
 
-    sidecar = _load(out_dir)
     pending = CsvPending(out_dir, SOURCE, sidecar, lambda: _save(out_dir, sidecar),
                          lambda rel: os.path.join(out_dir, f"{rel}.parquet"))
     pending.begin()

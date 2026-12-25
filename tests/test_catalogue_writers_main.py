@@ -42,6 +42,7 @@ ARGS = {
     "tools/catalog_pxweb_flowgrain.py": {"write": [], "dry": ["--dry-run"]},
     "tools/catalog_who_api.py": {"write": ["who_sdg"], "dry": ["who_sdg", "--dry-run"]},
     "tools/clean_catalogue_titles.py": {"write": ["--apply"], "dry": []},
+    "tools/bls_publish.py": {"write": ["catalogue", "--apply"], "dry": ["catalogue"]},
     "tools/statcan_new_cubes.py": {"write": ["--apply"], "dry": []},
     "tools/fix_statcan_frequency.py": {"write": ["--apply"], "dry": []},
     "tools/sync_source_rows_d1_to_local.py": {"write": ["--source", "zz", "--apply"], "dry": ["--source", "zz"]},
@@ -53,6 +54,7 @@ ARGS = {
     "tools/refresh_flowgrain_dates.py": {"write": ["--source", "zz", "--apply"], "dry": ["--source", "zz", "--dry-run"]},
     "core/coverage_dates.py": {"write": ["--apply"], "dry": ["--dry-run"]},
     "tools/repair_catalogue_dates.py": {"write": ["--plan", "p", "--apply"], "dry": ["--plan", "p"]},
+    "tools/publish_bea_regional.py": {"write": ["rows", "p", "--live"], "dry": ["prepare"]},
     "tools/selfhost/reconcile_catalogue.py": {"write": ["apply", "--out", "o", "--plan", "p", "--plan-sha", "s",
                                                         "--fts-measure", "m"],
                                               "dry": ["classify", "--out", "o", "--snapshot-dir", "d"]},
@@ -132,6 +134,7 @@ def _run_main_block(rel, path, block, argv, monkeypatch):
 # writer whose open turned read-only - or became a from-import - left discovery silently. Now the set is
 # exact: a file that leaves it or joins it is a deliberate edit here.
 EXPECTED_WRITERS = {
+    "tools/bls_publish.py",
     "core/apply_title_wave.py", "core/broaden_catalog.py", "core/build_series_metadata.py",
     "tools/_cat_bea.py", "tools/_cat_biotrademerch.py", "tools/_cat_critmin.py", "tools/_cat_efw.py",
     "tools/_cat_nonplastic.py", "tools/_cat_tradefoodcatbyproc.py", "tools/_cat_tradefoodprocbycat.py",
@@ -166,6 +169,7 @@ EXPECTED_WRITERS = {
     "core/coverage_dates.py",                                                      # joined 2026-12-23 (F7)
     "tools/repair_catalogue_dates.py",                                             # joined 2026-12-23 (F7)
     "updater/catalogue_marks.py",                            # joined 2026-12-24: the no_values mark of a derive
+    "tools/publish_bea_regional.py",                                               # joined 2026-12-24
 }
 
 # Writers whose entry must NOT hold the lock for the whole run, each with the premise that makes it safe pinned

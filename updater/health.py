@@ -571,6 +571,9 @@ _STUCK_FAIL_STATUSES = ("transient_fail", "definitive_fail", "killed_external")
 _STUCK_NEUTRAL_STATUSES = ("window_stopped", "running")
 _STUCK_SUCCESS_STATUSES = ("ok", "no_change", "partial")
 _STUCK_ALL_FAILED = _re.compile(r"(\d+)/(\d+) sub-unit\(s\) (?:transient-failed|returned 200 but parsed 0|REFUSED)")
+# finalize's other sentence for a pass without one row. Until 2026-12-24 it was not read here: "partial" with it counted
+# as a good day and ended the count of the failed ones.
+_STUCK_ALL_EMPTY = _re.compile(r"\ball \d+ attempted sub-units returned empty/404")
 _STUCK_PROGRESS = _re.compile(r"\(\+([1-9]\d*) (?:new )?rows\)")
 # The failed-sub-unit brackets _common.finalize (and census's REFUSED note) write.
 _STUCK_BRACKET = _re.compile(
@@ -686,8 +689,8 @@ def _stuck_ts(s):
 def _stuck_all_failed(note) -> bool:
     if any(seg.startswith(REST_NOTE) for seg in str(note).split("; ")):
         return False
-    m = _STUCK_ALL_FAILED.search(note)
-    return bool(m) and m.group(1) == m.group(2)
+    # each such sentence is read: updater/answers.py puts its own after the text of the pass
+    return any(m.group(1) == m.group(2) for m in _STUCK_ALL_FAILED.finditer(str(note))) or bool(_STUCK_ALL_EMPTY.search(str(note)))
 
 
 def _stuck_class(status, note) -> str:

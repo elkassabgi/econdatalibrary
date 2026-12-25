@@ -19,6 +19,7 @@ import {
   type Clock, LIMITS, MAX_CHARS, MCP_MAX_JSON_BYTES, type ToolResult, discard, errorDetail, fail, jsonCapped, readCapped, relayDetail, relayError, startClock, text,
   timeLeft, unreachable, upstream,
 } from "./upstream.ts";
+import { DATA_NOTE_HEADER, DATA_WARNING_HEADER, Warnings } from "./warnings.ts";
 
 // A whole-source bundle manifest does one catalogue read per series (api bundle.ts), ~13-16 ms each:
 // 1,035 series took 13.0 s and 3,822 took 59.8 s (AR-186). Above this the tool refuses before
@@ -39,9 +40,27 @@ const HF_TICKER = z.string().regex(/^[A-Za-z0-9.-]{1,12}$/);
 const num = (x: unknown) => (typeof x === "number" && Number.isFinite(x) ? x.toLocaleString("en-US") : "?");
 // A new object each time: one shared by two arguments becomes a "$ref" in the tool's schema, which some clients do not resolve.
 const isDay = () => z.string().regex(/^\d{4}-\d{2}-\d{2}$/);
-const csvUrl = (id: string) => `${ECON}/v1/series/${encodeURIComponent(id)}.csv`;
-const directDownload = (id: string) =>
-  `curl --compressed -H "X-API-Key: $ELKASSABGIDATA_KEY" -o series.csv "${csvUrl(id)}"`;
+/** One file of a table that is given in files by year (api/CONTRACT.md). */
+interface FileOf { year?: string; month?: string; piece?: number }
+const csvUrl = (id: string, f: FileOf = {}) => `${ECON}/v1/series/${encodeURIComponent(id)}.csv` +
+  (f.year ? `?year=${f.year}${f.month ? `&month=${f.month}` : ""}${f.piece ? `&piece=${f.piece}` : ""}` : "");
+const directDownload = (id: string, f: FileOf = {}) =>
+  `curl --compressed -H "X-API-Key: $ELKASSABGIDATA_KEY" -o series.csv "${csvUrl(id, f)}"`;
+const fileInputs = () => ({
+  year: z.string().regex(/^(\d{4}|none)$/).optional()
+    .describe("One year, e.g. '2024'. A very large table is given in one file for each year and needs it; 'none' = its rows without a date"),
+  month: z.string().regex(/^(0[1-9]|1[0-2])$/).optional().describe("With year: one month, '01' to '12', when the year is in one file for each month"),
+  piece: z.number().int().min(1).max(9999).optional().describe("With year: the number of the piece, when a year is in pieces"),
+});
+
+/** The answer for a table that is given in files by year, when no file was chosen. */
+function inYears(id: string, note: string, files: Array<FileOf & { rows?: number }> | null | undefined): ToolResult {
+  const list = files ?? [], shown = list.slice(-12);
+  return fail(`${id}: IN SEVERAL FILES - no data was read. ${note}\n` +
+    (shown.length ? `${list.length > shown.length ? `The last ${shown.length} of ${num(list.length)} files` : "The files"}: ` +
+      shown.map((x) => `year=${x.year}${x.month ? ` month=${x.month}` : ""}${x.piece ? ` piece=${x.piece}` : ""} (${num(x.rows)} rows)`).join("; ") + ".\n" : "") +
+    "Call again with the year that you need. get_econ_series_metadata has the whole list. One year is not the whole table: say so when you use it.");
+}
 
 /** A range from the catalogue. Many entries have no dates; "?" stands only for the one that is missing. */
 const dateRange = (a: unknown, b: unknown, sep: string): string => a || b ? `${a || "?"}${sep}${b || "?"}` : "no dates in the catalogue";
@@ -56,7 +75,9 @@ const NO_VALUES_ADVICE = "There is nothing to download for it, and another try g
 interface SeriesMeta {
   title?: string | null; frequency?: string | null; geography?: string | null; unit?: string | null;
   source?: string | null; start_date?: string | null; end_date?: string | null; last_updated?: string | null;
-  attribution?: string | null; no_published_values?: string | null;
+  attribution?: string | null; no_published_values?: string | null; data_warning?: string | null; data_warning_scope?: string;
+  files_note?: string | null; files?: Array<FileOf & { rows?: number }> | null;
+  data_note?: string | null; data_mark?: string | null;
   license?: SourceRow["license"];
 }
 interface HfObject {
@@ -89,9 +110,9 @@ function unknownSource(source: string, list: SourceRow[] | null): ToolResult | n
   if (!list || list.some((s) => s.source === source)) return null;
   const c = source.toLowerCase();
   const near = list.filter((s) => s.source.includes(c) || String(s.name ?? "").toLowerCase().includes(c)).slice(0, 8);
-  return fail(`'${source}' is not a source id in the Econ Data Library's list.` +
+  return new Warnings().addRows(near).on(fail(`'${source}' is not a source id in the Econ Data Library's list.` +
     (near.length ? ` Close matches: ${near.map((s) => `${s.source} (${s.name ?? ""})`).join("; ")}.` : "") +
-    " Find the id with list_econ_sources(contains=...).");
+    " Find the id with list_econ_sources(contains=...)."));
 }
 
 /** How many rows of each end fit in the answer, longest rows included. */
@@ -158,10 +179,13 @@ export function registerTools(s: McpServer, getKey: () => string | null): void {
     annotations: { readOnlyHint: true },
   }, async ({ query, source, limit, offset, lang }) => {
     const clock = startClock();
+    const warn = new Warnings();
     if (source) {
       // the check is a courtesy: at most half of the time goes to it
-      const bad = unknownSource(source, await readSources(startClock(LIMITS.callMs / 2)));
+      const known = await readSources(startClock(LIMITS.callMs / 2));
+      const bad = unknownSource(source, known);
       if (bad) return bad;
+      warn.addRows(known?.filter((x) => x.source === source));
     }
     const u = new URL(`${ECON}/v1/catalog`);
     u.searchParams.set("q", query);
@@ -179,23 +203,25 @@ export function registerTools(s: McpServer, getKey: () => string | null): void {
     } catch (e) {
       const f = unreachable("search_econ_series", e);
       f.content[0].text += `\n\n${narrower}`;
-      return f;
+      return warn.on(f);
     }
-    if (!r.ok) return relayError(r, "search_econ_series", r.status >= 500 ? narrower : "");
+    if (!r.ok) return warn.on(await relayError(r, "search_econ_series", r.status >= 500 ? narrower : ""));
     const d = await jsonCapped<{ total?: number; total_is_lower_bound?: boolean; results?: Array<Record<string, any>> }>(r);
-    if (!d) return fail("search_econ_series: the answer could not be read. Ask for fewer results.");
+    // without a list of results nothing is known: that must not read as "no series"
+    if (!Array.isArray(d?.results)) return warn.on(fail("search_econ_series: the answer could not be read. Ask for fewer results."));
     const today = todayUtc();
-    const list = d.results ?? [];
+    const list = d.results;
+    warn.addRows(list);
     let future = false;
     const lines = list.map((x) => {
       const what = [x.frequency, x.geography, x.unit].filter(Boolean).join(", ");
       const end = dayOf(x.end_date);
       if (end && end > today) future = true;
       return `${x.series_id}\n   ${x.title ?? "(untitled)"}${what ? ` [${what}]` : ""} ` +
-        `${dateRange(x.start_date, x.end_date, "→")}${end && end > today ? " (ends after today)" : ""} · license:${x.license_id ?? "?"}`;
+        `${dateRange(x.start_date, x.end_date, "→")}${end && end > today ? " (ends after today)" : ""} · license:${x.license_id ?? "?"}${x.data_mark ? `\n   ${x.data_mark}` : ""}`;
     });
     const total = `${d.total_is_lower_bound ? "At least " : ""}${num(d.total)}`;
-    return text(
+    return warn.on(text(
       `${total} series match "${query}"${source ? ` in ${source}` : ""}. ` +
       (lines.length === 0
         ? (offset ? `No results from result ${offset + 1}: that is past the end of the matches.`
@@ -204,16 +230,20 @@ export function registerTools(s: McpServer, getKey: () => string | null): void {
         : `Showing ${lines.length}${offset ? ` from result ${offset + 1}` : ""}:\n\n${lines.join("\n")}\n\n` +
           (future ? `${FUTURE_NOTE}\n` : "") +
           "Some entries are whole tables with many series inside. Fetch data with get_econ_series(series_id). " +
-          "Metadata + citation with get_econ_series_metadata."));
+          "Metadata + citation with get_econ_series_metadata.")));
   });
 
   /** `stored` = the size of the object in the store, when known. */
-  type Read = { kind: "scan"; scan: Scan; stored: number | null; meta: SeriesMeta | null } | { kind: "answer"; answer: ToolResult };
+  type Read = { kind: "scan"; scan: Scan; stored: number | null; meta: SeriesMeta | null; note: string; warn: Warnings } | { kind: "answer"; answer: ToolResult };
 
   /** Metadata, then the CSV as a stream. Every way it can fail is an answer with isError. */
   async function readSeries(tool: string, id: string, keep: number,
-                            f: { from?: string; to?: string; geo?: string }): Promise<Read> {
-    const answer = (a: ToolResult): Read => ({ kind: "answer", answer: a });
+                            f: { from?: string; to?: string; geo?: string } & FileOf): Promise<Read> {
+    const warn = new Warnings(), src = id.split(":")[0];
+    const answer = (a: ToolResult): Read => ({ kind: "answer", answer: warn.on(a) });
+    // csvUrl leaves them out without a year: the whole table would come, without a word
+    if (!f.year && (f.month || f.piece)) return answer(fail(`${tool}: month and piece need year. No data was read.`));
+    if (f.year && (f.from || f.to)) return answer(fail(`${tool}: use year, or date_from and date_to, not both. No data was read.`));
     const clock = startClock();
     // metadata first (free): citation, license, coverage. Best effort: the data call decides success.
     let meta: SeriesMeta | null = null;
@@ -222,12 +252,14 @@ export function registerTools(s: McpServer, getKey: () => string | null): void {
       const mr = await upstream(`${ECON}/v1/series/${encodeURIComponent(id)}.metadata.json`, null, false,
         startClock(LIMITS.callMs / 6));   // it only adds the citation: it may not eat the time of the data
       if (mr.ok) meta = await jsonCapped<SeriesMeta>(mr);
-      else if (mr.status === 451) return answer(await relayError(mr, tool));
+      else if (mr.status === 451 || mr.status === 410) return answer(await relayError(mr, tool));   // 410: a retired id, the text has the new ones
       else { unknown = mr.status === 404; await discard(mr); }
     } catch { /* best effort */ }
+    if (meta) warn.addRows([{ ...meta, series_id: id, source: src }]);
     // Before the key: no key gets data here. When the metadata was not read, the data call answers with the same sentence.
     const none = noPublishedValues(meta);
     if (none) return answer(fail(`${id}: NO PUBLISHED VALUES - ${none}.\n${meta?.title ? `Title: ${meta.title}\n` : ""}${NO_VALUES_ADVICE}`));
+    if (meta?.files_note && !f.year && !f.from && !f.to) return answer(inYears(id, meta.files_note, meta.files));
     const key = getKey();
     if (!key) {
       return answer(fail(
@@ -238,19 +270,23 @@ export function registerTools(s: McpServer, getKey: () => string | null): void {
         "Without a key these work: search_econ_series, get_econ_series_metadata, list_econ_sources, get_data_freshness, " +
         "get_econ_bundle_manifest. Do not fill in values from memory."));
     }
-    const du = new URL(csvUrl(id));
+    const du = new URL(csvUrl(id, f));
     du.searchParams.set("raw", "1"); // bare CSV; this server prepends its own citation block
     if (f.from) du.searchParams.set("from", f.from);
     if (f.to) du.searchParams.set("to", f.to);
     if (f.geo) du.searchParams.set("geo", f.geo);
     let r: Response;
     try { r = await upstream(du.toString(), key, true, clock); } catch (e) { return answer(unreachable(tool, e)); }
+    // the header has no scope: without the metadata only this series is known to have the warning
+    if (!meta?.data_warning) warn.addSeries([id], r.headers.get(DATA_WARNING_HEADER));
+    const said = meta?.data_note ?? r.headers.get(DATA_NOTE_HEADER), note = said ? `${said}\n` : "";
     if (r.status === 401) {
       return answer(fail(`${tool}: the API refused the key that is configured on this MCP server (HTTP 401: ${await errorDetail(r)}). ` +
         `The key may be expired or mistyped. Check it at ${ACCOUNT_URL} and update the server's configuration.`));
     }
     if (!r.ok) {
-      const d = await jsonCapped<{ error?: string; detail?: string }>(r, 64 * 1024);
+      const d = await jsonCapped<{ error?: string; detail?: string; files?: Array<FileOf & { rows?: number }> }>(r, 64 * 1024);
+      if (d?.error === "table_in_years" && d.detail) return answer(inYears(id, d.detail, d.files));
       if (d?.error === "no_published_values" && d.detail) {
         return answer(fail(`${id}: NO PUBLISHED VALUES - ${d.detail.trim().replace(/\.$/, "")}.\n${NO_VALUES_ADVICE}`));
       }
@@ -302,7 +338,7 @@ export function registerTools(s: McpServer, getKey: () => string | null): void {
       // An empty 200 is forbidden by the contract (R620).
       return answer(fail(`${id}: the server returned no data rows at all. The contract forbids an empty 200, so this is a fault, not an empty series: retry, and if it persists the series is not being served correctly.`));
     }
-    return { kind: "scan", scan, stored: passthrough && len !== null ? Number(len) : null, meta };
+    return { kind: "scan", scan, stored: passthrough && len !== null ? Number(len) : null, meta, note, warn };
   }
 
   function metaBlock(id: string, m: SeriesMeta | null): string {
@@ -321,13 +357,13 @@ export function registerTools(s: McpServer, getKey: () => string | null): void {
   const rowCount = (s2: Scan) => s2.notProved ? `at least ${num(s2.rows)} rows received (NOT PROVED COMPLETE)` : `${s2.stopped === null ? "" : "more than "}${num(s2.rows)} rows`;
   const seriesCount = (s2: Scan) => `${s2.seriesCapped ? "more than " : s2.notProved ? "at least " : ""}${num(s2.series)} series`;
 
-  function stoppedNote(id: string, s2: Scan, stored: number | null, filtered: boolean): string {
+  function stoppedNote(id: string, s2: Scan, stored: number | null, filtered: boolean, file: FileOf = {}): string {
     if (s2.notProved) {
       return "NOT PROVED COMPLETE: the length of this answer was lost on the way, so this tool cannot show that every row arrived. " +
         "There may be more rows, and the last rows received may not be the newest. " +
         (s2.cutLine ? "The last line had no line end, so it may be cut in the middle of a number: it is left out of the table and of all counts. " : "") +
         (s2.layout === "long" ? "An answer with date_from/date_to ends with a row count that proves it. " : "") +
-        `The whole file: ${directDownload(id)}\n`;
+        `The whole file: ${directDownload(id, file)}\n`;
     }
     if (s2.stopped === null) return "";
     const why = s2.stopped === "size" ? `after ${(s2.bytes / (1024 * 1024)).toFixed(0)} MB of text`
@@ -336,8 +372,8 @@ export function registerTools(s: McpServer, getKey: () => string | null): void {
     return `INCOMPLETE: this series is larger than this tool reads in one call. The read stopped ${why}, at row ${num(s2.rows)}` +
       (s2.lastDate ? ` (dates read so far: ${s2.firstDate} to ${s2.lastDate})` : "") +
       ". The rows after that are NOT in the counts or in the table below. " +
-      (canFilter ? `For a later period ask again with ${filtered ? "a narrower " : ""}date_from/date_to. ` : "") +
-      `The whole file: ${directDownload(id)}\n`;
+      (canFilter && !file.year ? `For a later period ask again with ${filtered ? "a narrower " : ""}date_from/date_to. ` : "") +
+      `The whole file: ${directDownload(id, file)}\n`;
   }
 
   /** Said when the last rows are shown and may not be the newest. */
@@ -362,26 +398,27 @@ export function registerTools(s: McpServer, getKey: () => string | null): void {
       date_to: isDay().optional().describe("Last date, YYYY-MM-DD; today's date leaves out projections"),
       geo: z.string().regex(/^[A-Za-z0-9]{2,3}$/).optional()
         .describe("World Bank economy code for a grouped 'worldbank_wdi:' series, e.g. POL. Other sources refuse it."),
+      ...fileInputs(),
       max_rows: z.number().int().min(10).max(2000).default(400),
       rows_from: z.enum(["both_ends", "latest", "first"]).default("both_ends")
         .describe("Which rows to show when there are more than max_rows"),
     },
     annotations: { readOnlyHint: true },
-  }, async ({ series_id, date_from, date_to, geo, max_rows, rows_from }) => {
-    const got = await readSeries("get_econ_series", series_id, max_rows, { from: date_from, to: date_to, geo });
+  }, async ({ series_id, date_from, date_to, geo, year, month, piece, max_rows, rows_from }) => {
+    const got = await readSeries("get_econ_series", series_id, max_rows, { from: date_from, to: date_to, geo, year, month, piece });
     if (got.kind === "answer") return got.answer;
-    const { scan, stored, meta } = got;
-    const filtered = !!(date_from || date_to || geo);
+    const { scan, stored, meta, note, warn } = got;
+    const filtered = !!(date_from || date_to || geo || year);
     const check = describeValues(scan, todayUtc(), scopeOf(scan, filtered));
     const { body, shown } = rowBlock(scan, max_rows, rows_from);
     const series = scan.series > 1 ? ` in ${seriesCount(scan)} (this id is a table: the ${scan.layout === "long" ? "series_id" : "series_key"} column says which row belongs to which)` : "";
     const res = text(
-      `${metaBlock(series_id, meta)}${series_id} — ${rowCount(scan)}${series}; showing ${shown}\n` +
-      stoppedNote(series_id, scan, stored, filtered) + orderNote(scan, shown) +
+      `${metaBlock(series_id, meta)}${note}${series_id}${year ? ` (only year ${year}${month ? `, month ${month}` : ""}${piece ? `, piece ${piece}` : ""})` : ""} — ${rowCount(scan)}${series}; showing ${shown}\n` +
+      stoppedNote(series_id, scan, stored, filtered, { year, month, piece }) + orderNote(scan, shown) +
       `${check.lines.join("\n")}\n\n${scan.header}\n${body}\n\n` +
       `Source: Econ Data Library (econdatalibrary.com). Honor the license above; see the data-honesty resource for standing caveats.`);
     if (check.isError) res.isError = true;
-    return res;
+    return warn.on(res);
   });
 
   s.registerTool("check_econ_series_values", {
@@ -390,24 +427,24 @@ export function registerTools(s: McpServer, getKey: () => string | null): void {
       "Reads a whole econ series and reports whether it holds real values: how many cells are numbers, empty or zero, " +
       "the smallest and largest number, the date range, and the newest number dated today or before. Returns counts and a few " +
       "sample rows, not the data. In a table it counts the series that hold no number. Where the value column of a table is not known, it says so. Use it before you rely on a series. REQUIRES the free ElkassabgiData API key.",
-    inputSchema: { series_id: z.string().min(3).describe("Exact catalog id from search_econ_series") },
+    inputSchema: { series_id: z.string().min(3).describe("Exact catalog id from search_econ_series"), ...fileInputs() },
     annotations: { readOnlyHint: true },
-  }, async ({ series_id }) => {
-    const got = await readSeries("check_econ_series_values", series_id, 3, {});
+  }, async ({ series_id, year, month, piece }) => {
+    const got = await readSeries("check_econ_series_values", series_id, 3, { year, month, piece });
     if (got.kind === "answer") return got.answer;
-    const { scan, stored, meta } = got;
-    const check = describeValues(scan, todayUtc(), scopeOf(scan, false));
+    const { scan, stored, meta, note, warn } = got;
+    const check = describeValues(scan, todayUtc(), scopeOf(scan, !!year));
     const res = text(
-      `${series_id}: ${scan.notProved ? rowCount(scan) + " - " : ""}${check.head}\n${meta?.title ? meta.title + "\n" : ""}` +
+      `${series_id}${year ? ` (only year ${year}${month ? `, month ${month}` : ""}${piece ? `, piece ${piece}` : ""})` : ""}: ${scan.notProved ? rowCount(scan) + " - " : ""}${check.head}\n${meta?.title ? meta.title + "\n" : ""}${note}` +
       `Rows: ${rowCount(scan)}${scan.series ? ` in ${seriesCount(scan)}` : ""}.\n` +
-      stoppedNote(series_id, scan, stored, false) +
+      stoppedNote(series_id, scan, stored, !!year, { year, month, piece }) +
       `${check.lines.join("\n")}\n` +
       (meta?.last_updated ? `Last successful update recorded for it: ${String(meta.last_updated).slice(0, 10)}.\n` : "") +
       `\nFirst rows:\n${scan.header}\n${scan.first.join("\n")}` +
       (scan.stopped === null && scan.rows > 3 ? `\nLast rows${scan.notProved ? " received, which may not be the newest" : ""}:\n${scan.last.slice(-Math.min(3, scan.rows - 3)).join("\n")}` : "") +
       `\n\nThis check looks for numbers. It does not compare them with the publisher's.`);
     if (check.isError) res.isError = true;
-    return res;
+    return warn.on(res);
   });
 
   s.registerTool("get_econ_series_metadata", {
@@ -428,13 +465,14 @@ export function registerTools(s: McpServer, getKey: () => string | null): void {
     let r: Response;
     try { r = await upstream(u.toString()); } catch (e) { return unreachable("get_econ_series_metadata", e); }
     if (!r.ok) return relayError(r, "get_econ_series_metadata", r.status === 404 ? "Find the exact id with search_econ_series." : "");
-    const m = await jsonCapped<SeriesMeta>(r);
-    if (!m) return fail("get_econ_series_metadata: the answer could not be read. Try again.");
+    const all = await jsonCapped<SeriesMeta>(r);
+    if (!all) return fail("get_econ_series_metadata: the answer could not be read. Try again.");
+    const { data_warning, data_warning_scope, ...m } = all;
     const end = dayOf(m.end_date);
     const none = noPublishedValues(m);
-    return text((none ? `NO PUBLISHED VALUES - ${none}. ${NO_VALUES_ADVICE}\n\n` : "") + JSON.stringify(m, null, 1) +
+    return new Warnings().addRows([{ series_id, source: series_id.split(":")[0], data_warning, data_warning_scope }]).on(text((none ? `NO PUBLISHED VALUES - ${none}. ${NO_VALUES_ADVICE}\n\n` : "") + JSON.stringify(m, null, 1) +
       (end && end > todayUtc() ? `\n\nNOTE on end_date ${end}: ${FUTURE_NOTE}` : "") +
-      (m.last_updated ? "" : "\n\nNOTE on last_updated: no successful update is recorded for this series, so its freshness is not known."));
+      (m.last_updated ? "" : "\n\nNOTE on last_updated: no successful update is recorded for this series, so its freshness is not known.")));
   });
 
   s.registerTool("list_econ_sources", {
@@ -457,12 +495,12 @@ export function registerTools(s: McpServer, getKey: () => string | null): void {
     }
     const shown = list.slice(offset, offset + limit);
     const more = list.length - offset - shown.length;
-    return text(
+    return new Warnings().addRows(shown).on(text(
       `${num(list.length)} source(s)${contains ? ` matching "${contains}"` : ""}` +
       (shown.length < list.length ? ` (showing ${shown.length ? `${offset + 1}-${offset + shown.length}` : "none"}${more > 0 ? `; ${more} more with offset=${offset + shown.length}` : ""})` : "") +
       ":\n\n" +
       shown.map((x) => `${x.source} — ${x.name ?? ""} · ${licenceText(x.license)}` +
-        (/terms_url/i.test(x.license?.name ?? "") && x.license?.url ? ` (${x.license.url})` : "")).join("\n"));
+        (/terms_url/i.test(x.license?.name ?? "") && x.license?.url ? ` (${x.license.url})` : "")).join("\n")));
   });
 
   s.registerTool("get_data_freshness", {
@@ -500,7 +538,8 @@ export function registerTools(s: McpServer, getKey: () => string | null): void {
     const b = buildBoard(list, ledger?.datasets ?? [], today);
     const page = source ? b.rows : b.rows.slice(offset, offset + limit);
     const more = b.rows.length - offset - page.length;
-    return text(
+    const named = new Set(page.map((x) => x.source));
+    return new Warnings().addRows(list.filter((x) => named.has(x.source))).on(text(
       `Econ data freshness, read ${new Date().toISOString().slice(0, 16)}Z` +
       (source ? "" : ` - ${num(b.rows.length)} sources: ${b.counts.map(([k, v]) => `${k}=${v}`).join(", ")}`) + "\n" +
       (ledger ? "" : "The record of the latest runs could not be read just now: only the last full success is shown.\n") +
@@ -510,7 +549,7 @@ export function registerTools(s: McpServer, getKey: () => string | null): void {
       (b.anyFuture ? `${FUTURE_NOTE}\n` : "") +
       (b.counts.some(([k]) => k === NO_RECORD) && source
         ? "Do not call this source up to date, and do not call it out of date: that is not known here.\n" : "") +
-      "An update run that succeeded does not prove that the cells hold values: check_econ_series_values reads them.");
+      "An update run that succeeded does not prove that the cells hold values: check_econ_series_values reads them."));
   });
 
   s.registerTool("get_econ_bundle_manifest", {
@@ -542,6 +581,7 @@ export function registerTools(s: McpServer, getKey: () => string | null): void {
         `get each one with get_econ_series / get_econ_series_metadata instead.`);
     }
     const clock = startClock();
+    const warn = new Warnings();
     if (source) {
       // SIZE IT FIRST. The manifest does one catalogue read per series, so a large source takes
       // longer than this tool waits (AR-186 #2). The catalogue's total for a source is cheap and edge-cached.
@@ -551,14 +591,16 @@ export function registerTools(s: McpServer, getKey: () => string | null): void {
       let cr: Response;
       try { cr = await upstream(c.toString(), null, true, clock); } catch (e) { return unreachable("get_econ_bundle_manifest (sizing the source)", e); }
       if (!cr.ok) return relayError(cr, "get_econ_bundle_manifest (sizing the source)");
-      const total = Number((await jsonCapped<{ total?: number }>(cr))?.total ?? NaN);
+      const size = await jsonCapped<{ total?: number; results?: Array<Record<string, any>> }>(cr);
+      warn.addRows(size?.results);
+      const total = Number(size?.total ?? NaN);
       if (!Number.isFinite(total)) return fail(`Could not read how many series '${source}' has; nothing was requested.`);
       if (total === 0) return fail(`The catalogue lists no series for source '${source}' - check the id with list_econ_sources.`);
       if (total > BUNDLE_SOURCE_MAX) {
-        return fail(`Source '${source}' has ${num(total)} catalogued series - more than one manifest ` +
+        return warn.on(fail(`Source '${source}' has ${num(total)} catalogued series - more than one manifest ` +
           `can be built for within this tool's time limit (${num(BUNDLE_SOURCE_MAX)}). Narrow it: ` +
           `search_econ_series(query, source="${source}") and pass up to 50 ids, or fetch series one by one ` +
-          `with get_econ_series.`);
+          `with get_econ_series.`));
       }
     }
     const u = new URL(`${ECON}/v1/bundle`);
@@ -568,28 +610,34 @@ export function registerTools(s: McpServer, getKey: () => string | null): void {
     let body: { text: string; capped: boolean };
     try {
       r = await upstream(u.toString(), null, false, clock);
-      if (!r.ok) return await relayError(r, "get_econ_bundle_manifest");
+      if (!r.ok) return warn.on(await relayError(r, "get_econ_bundle_manifest"));
       body = await readCapped(r, MCP_MAX_JSON_BYTES);
     } catch (e) {
       // the sizing total comes from a cached count that has drifted before (R709), so a
       // manifest under the limit can still take longer than the wait (AR-186 L1)
-      return fail(`The manifest did not arrive in time ` +
+      return warn.on(fail(`The manifest did not arrive in time ` +
         `(${e instanceof Error ? e.message : String(e)}) - the server builds it one series at a time. ` +
-        `Ask for fewer series: pass up to 50 ids from search_econ_series.`);
+        `Ask for fewer series: pass up to 50 ids from search_econ_series.`));
     }
-    if (body.capped) return fail("The manifest is larger than this tool can hold. Ask for fewer series.");
+    if (body.capped) return warn.on(fail("The manifest is larger than this tool can hold. Ask for fewer series."));
     type Manifest = {
       "econdl:resource_url_count"?: number;
       resources?: Array<{
         name: string; path: string[];
         "econdl:provenance"?: { name?: string | null; attribution?: string | null; terms_url?: string | null;
-          license?: SourceRow["license"] };
+          license?: SourceRow["license"]; data_warning?: string | null;
+          series_warnings?: Array<{ series_ids: string[]; warning: string }>; series_notes?: Array<{ series_id: string; mark: string }> };
       }>;
       "econdl:unresolved"?: Array<{ id: string; reason: string }>;
     };
     let d: Manifest;
-    try { d = JSON.parse(body.text) as Manifest; } catch { return fail("The manifest arrived but could not be read (it is not valid JSON). Try again."); }
+    try { d = JSON.parse(body.text) as Manifest; } catch { return warn.on(fail("The manifest arrived but could not be read (it is not valid JSON). Try again.")); }
     const res = d.resources ?? [];
+    for (const x of res) {
+      const p = x["econdl:provenance"];
+      warn.add(x.name, p?.data_warning);
+      for (const w of p?.series_warnings ?? []) warn.addSeries(w.series_ids, w.warning);
+    }
     const unresolved = d["econdl:unresolved"] ?? [];
     const SHOW = 40;
     let shown = 0;
@@ -602,11 +650,12 @@ export function registerTools(s: McpServer, getKey: () => string | null): void {
         `   licence: ${lic.name ?? lic.id ?? "see the source's metadata"}${lic.commercial_ok === false ? " - NON-COMMERCIAL" : ""}${lic.no_modify ? " - NO MODIFICATION" : ""}` +
         `${p.terms_url ? ` · terms ${p.terms_url}` : ""}\n` +
         (p.attribution ? `   attribution: ${p.attribution}\n` : "");
-      const urls = x.path.slice(0, take).map((u2) => `   ${ECON}${u2}`);
+      const marks = new Map((p.series_notes ?? []).map((n) => [`/v1/series/${encodeURIComponent(n.series_id)}.csv`, n.mark]));
+      const urls = x.path.slice(0, take).map((u2) => `   ${ECON}${u2}${marks.has(u2) ? ` (${marks.get(u2)})` : ""}`);
       const more = x.path.length - take;
       return head + urls.join("\n") + (more > 0 ? `\n   … ${num(more)} more URL(s) for this source` : "");
     });
-    return text(
+    return warn.on(text(
       `Bundle manifest generated ${todayUtc()}: ` +
       `${num(d["econdl:resource_url_count"] ?? 0)} series URL(s) in ${res.length} source(s)` +
       `${unresolved.length ? `; ${unresolved.length} id(s) NOT resolved` : ""}. The URLs serve the current data, ` +
@@ -615,7 +664,7 @@ export function registerTools(s: McpServer, getKey: () => string | null): void {
       (unresolved.length ? `\n\nNot resolved (reported, never dropped):\n` +
         unresolved.slice(0, 50).map((x) => `- ${x.id}: ${x.reason}`).join("\n") : "") +
       (res.some((x) => x.path.length) ? `\n\n${keyNote(true)}\nFetch each URL with the key, e.g. curl --compressed -H "X-API-Key: $ELKASSABGIDATA_KEY" -o <file>.csv "<url>".`
-        : "\n\nThere is nothing to download in this manifest."));
+        : "\n\nThere is nothing to download in this manifest.")));
   });
 
   // ═════════════════ HF DATA LIBRARY ═════════════════

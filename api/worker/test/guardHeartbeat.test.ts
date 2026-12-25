@@ -35,7 +35,7 @@ test("the beat is served as a timestamp and counts only", async () => {
   assert.deepEqual(body, { utc: BEAT.utc, table_ok: true, jobs_alive: 2, jobs_tracked: 3,
                            emptiness_ran: true, fetch_without_write: 0, sec_edgar_local_ok: null,
                            statcan_lane_ok: null, desktop_pass_ok: null, daily_gate_ok: null,
-                           health_gate_ok: null, catalogue_swap_ok: null });
+                           health_gate_ok: null, catalogue_swap_ok: null, crawlers_ok: null });
   const text = JSON.stringify(body);
   for (const secret of ["WORKSTATION-NAME", "ingest_a", "ingest_c", "some_source"]) {
     assert.equal(text.includes(secret), false, secret);
@@ -48,7 +48,7 @@ test("every field is the beat's own, not a constant (R1226: fixed true/0 mutants
   assert.deepEqual(await r.json(), { utc: BEAT.utc, table_ok: false, jobs_alive: 2, jobs_tracked: 3,
                                      emptiness_ran: false, fetch_without_write: 3, sec_edgar_local_ok: null,
                                      statcan_lane_ok: null, desktop_pass_ok: null, daily_gate_ok: null,
-                                     health_gate_ok: null, catalogue_swap_ok: null });
+                                     health_gate_ok: null, catalogue_swap_ok: null, crawlers_ok: null });
 });
 
 test("the daily mail and the health gate cross as two verdicts only (T0 item B39)", async () => {
@@ -105,6 +105,15 @@ test("the statcan lane crosses as a verdict only: ok, not ok, or an older publis
   assert.equal(old.statcan_lane_ok, null, "a publisher older than B3 is unreported, never ok");
 });
 
+test("a stopped crawler crosses as a verdict only", async () => {
+  const ask = async (v: unknown) => await (await handleGuardHeartbeat(envWith({ ...BEAT, crawler_stops: v }))).json() as Record<string, unknown>;
+  const bad = await ask({ stopped: [{ job: "some_source", line: "FATAL: E:/x is damaged", starts: 3, log: "logs/y" }] });
+  assert.equal(bad.crawlers_ok, false);
+  for (const secret of ["some_source", "FATAL", "logs/"]) assert.equal(JSON.stringify(bad).includes(secret), false, secret);
+  assert.equal((await ask({ stopped: [] })).crawlers_ok, true);
+  for (const unknown of [{ unreadable: "OSError" }, null, "x"]) assert.equal((await ask(unknown)).crawlers_ok, false);
+});
+
 test("the desktop pass crosses as a verdict only: ok, not ok, or an older publisher (T0 item B36)", async () => {
   const problem = "3 passes in a row advanced nothing";
   const bad = await (await handleGuardHeartbeat(envWith({ ...BEAT, desktop_pass: { empty_passes: 3, last_ok_utc: "2026-09-20T01:02:03Z" },
@@ -121,7 +130,7 @@ test("the desktop pass crosses as a verdict only: ok, not ok, or an older publis
 
 test("a beat carrying the release watch serves the SAME key set and none of its content (release watch B8.12)", async () => {
   const keys = Object.keys(await (await handleGuardHeartbeat(envWith(BEAT))).json() as object).sort();
-  assert.deepEqual(keys, ["catalogue_swap_ok", "daily_gate_ok", "desktop_pass_ok", "emptiness_ran", "fetch_without_write",
+  assert.deepEqual(keys, ["catalogue_swap_ok", "crawlers_ok", "daily_gate_ok", "desktop_pass_ok", "emptiness_ran", "fetch_without_write",
                           "health_gate_ok", "jobs_alive", "jobs_tracked", "sec_edgar_local_ok",
                           "statcan_lane_ok",
                           "table_ok", "utc"]);

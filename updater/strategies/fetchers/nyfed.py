@@ -99,7 +99,8 @@ def _fetch(sess, fred_id, start, key, tries=5):
                 raise TransientError(f"nyfed HTTP {r.status_code}")
             time.sleep(min(2 ** a, 30)); continue
         # 4xx (e.g. a retired/invalid FRED id): no data for this series this run, not a break.
-        return []
+        # The code goes to update(), which names the series when we hold it.
+        return r.status_code
     raise TransientError("nyfed: retry budget exhausted")
 
 
@@ -135,6 +136,9 @@ def update(unit, since) -> Result:
             time.sleep(0.4)
             continue
 
+        why = "no value for the days that we asked, and we hold the first of them"
+        if isinstance(obs, int):
+            obs, why = [], f"HTTP {obs}"
         keys, dates, vals = [], [], []
         for o in obs:
             d = _parse_date(o.get("date", ""))
@@ -149,7 +153,7 @@ def update(unit, since) -> Result:
 
         if not keys:
             total += blob.row_count(path)
-            tally.empty_unit()
+            tally.missing_unit(SOURCE, name, why, held=last is not None)
             time.sleep(0.4)
             continue
 

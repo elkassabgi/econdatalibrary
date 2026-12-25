@@ -290,6 +290,94 @@ def _emptiness_verdict() -> dict:
         return {"ran": False, "error": f"{type(e).__name__}: {e}"[:200]}
 
 
+LOGS_LOCAL = os.path.join(ROOT, "logs")
+STOP_STARTS = 3          # so many starts in a row that end with such a line: not one bad answer of a publisher
+JUST_STARTED_S = 120.0   # the newest start can be a few seconds old when the beat is made, with no line yet
+CRASH_SOON_S = 600.0     # a trace counts only when the start ended so soon: a crawler that crashes after hours has worked
+_STOP_LINE = re.compile(r"^(?:\[\d\d:\d\d:\d\d\]\s*)?((?:FATAL|REFUSING)\b.*)")
+
+
+def _tail(path: str) -> list:
+    """The last lines with text of a log, [] for none. Only its end is read."""
+    try:
+        with open(path, "rb") as fh:
+            fh.seek(max(0, os.path.getsize(path) - 8192))
+            lines = fh.read().decode("utf-8", "replace").splitlines()
+    except FileNotFoundError:
+        return []
+    return [x.rstrip() for x in lines if x.strip()]
+
+
+def _lasted_s(path: str) -> float:
+    """Seconds from the start that the name of the log says (MMdd_HHmm, local time) to the last write of its two logs."""
+    err = path[:-len(".log")] + ".err.log"
+    end = dt.datetime.fromtimestamp(max(os.path.getmtime(p) for p in (path, err) if os.path.exists(p)))
+    month, day, hour, minute = (int(x) for x in re.search(r"_(\d\d)(\d\d)_(\d\d)(\d\d)\.log$", path).groups())
+    year = end.year - (month > end.month)                    # started in December, ended in January
+    return (end - dt.datetime(year, month, day, hour, minute)).total_seconds()
+
+
+def _stop_line(path: str) -> "str | None":
+    """The line with which this start ended by itself: FATAL, REFUSING, or the error of a crash soon after the start."""
+    out, err = _tail(path), _tail(path[:-len(".log")] + ".err.log")
+    for lines in (out, err):
+        m = _STOP_LINE.match(lines[-1]) if lines else None
+        if m:
+            return m.group(1)
+    # A crawler that prints a trace and works on is not a crash: it lasts longer.
+    if any(x.startswith("Traceback (most recent call last)") for x in err) and _lasted_s(path) < CRASH_SOON_S:
+        return "crash: " + err[-1].strip()
+    return None
+
+
+def _crawler_stops(logs: "str | None" = None) -> list:
+    """The crawlers that stop at each start: [{"job", "line", "starts", "log"}]; [] when none does.
+
+    WHY. A crawler that finds a damaged state file stops before its first request and says so in its log (FATAL; the CBS
+    crawler writes REFUSING to the error stream). The guard starts it again at each tick, so it stops again, for weeks, and
+    the beat said only "not running: finished or dead". Read here: the last line of the output and of the error log of its
+    newest starts, as RELAUNCH_GUARD.ps1 names them. All of the last STOP_STARTS starts (or as many as there are) must end
+    so. The newest start is left out only while neither of its logs has a line: a repaired crawler that works writes lines,
+    and must not be called stopped for the starts before it. A job with logs/<job>.DONE is retired."""
+    logs, now, out = logs or LOGS_LOCAL, dt.datetime.now().timestamp(), []
+    names = {e.name: e for e in os.scandir(logs)}
+    for script in _tracked():
+        if not script.startswith("ingest_"):
+            continue                                         # the statcan lane has its own verdict (_lane_problem)
+        job = script[len("ingest_"):-len(".py")]
+        if job + ".DONE" in names:
+            continue
+        starts = sorted((e for n, e in names.items() if re.fullmatch(rf"guard_{job}_\d{{4}}_\d{{4}}\.log", n)),
+                        key=lambda e: e.stat().st_mtime, reverse=True)[:STOP_STARTS + 1]
+        if len(starts) > 1 and now - os.path.getmtime(starts[0].path) < JUST_STARTED_S \
+                and not _tail(starts[0].path) and not _tail(starts[0].path[:-len(".log")] + ".err.log"):
+            starts = starts[1:]
+        found = [_stop_line(e.path) for e in starts[:STOP_STARTS]]
+        if found and all(found):
+            out.append({"job": job, "line": found[0][:300], "starts": len(found), "log": "logs/" + starts[0].name})
+    return out
+
+
+def _crawler_stops_beat() -> dict:
+    """{"stopped": [...]} or {"unreadable": why}: a fault here is never "none has stopped"."""
+    try:
+        return {"stopped": _crawler_stops()}
+    except BaseException as e:                               # noqa: BLE001 - the beat must go out regardless
+        return {"unreadable": f"{type(e).__name__}: {e}"[:200]}
+
+
+def crawler_stop_lines(beat) -> list:
+    """One line in plain words for each crawler that has stopped. The daily check and the daily mail both print these."""
+    if not isinstance(beat, dict) or "crawler_stops" not in beat:
+        return []                                            # an older publisher: check() says so
+    d = beat["crawler_stops"]
+    if not isinstance(d, dict) or not isinstance(d.get("stopped"), list):
+        return [f"the workstation could not read the crawlers' logs, so a stopped crawler is not seen: {str(d)[:200]}"]
+    return [f"the crawler {s['job']} has STOPPED and loads nothing: each of its last {s['starts']} start(s) ended with "
+            f"\"{s['line']}\". It does not repair itself. A person must look at {s['log']} on the workstation."
+            for s in d["stopped"]]
+
+
 LANE_PROGRESS_LOCAL = os.path.join(ROOT, "logs", "statcan_lane.progress.json")
 
 
@@ -764,7 +852,11 @@ def _local_publish_beat(work: "str | None" = None) -> dict:
         try:
             with open(os.path.join(work or writer_lock.LOCAL_PUBLISH_WORK, src, "status.json"), encoding="utf-8") as fh:
                 s = json.load(fh)
-            for k in ("refused", "held"):                    # the mail names ten; the file on this machine has them all
+            # Every refused table by its name, the ten first ones also with the reason: a table that no person can allow
+            # (two rows for one key and date) must not wait unseen.
+            s["refused_more"] = sorted(s.get("refused") or {})[10:]
+            s["refused"] = dict(sorted((s.get("refused") or {}).items()))
+            for k in ("refused", "held"):                    # the mail explains ten; the file on this machine has them all
                 s[k + "_n"] = len(s.get(k) or {})
                 s[k] = {t: str(w)[:120] for t, w in list((s.get(k) or {}).items())[:10]}
             for k in ("not_in_search", "names_to_clear"):
@@ -851,6 +943,16 @@ def _list_renewal_beat():
     try:
         from updater import list_renewal                     # noqa: PLC0415
         return list_renewal.beat_value()
+    except BaseException as e:                               # noqa: BLE001 - the beat must go out regardless
+        return {"unreadable": f"{type(e).__name__}: {e}"[:200]}
+
+
+def _store_audit_beat():
+    """body["store_audit"] (updater/store_audit.py beat_value): which files of our own store cannot be read, and the date
+    of each look; nothing before the switch. It reads one small file and no store file. Any fault is {"unreadable": ...}."""
+    try:
+        from updater import store_audit                      # noqa: PLC0415
+        return store_audit.beat_value()
     except BaseException as e:                               # noqa: BLE001 - the beat must go out regardless
         return {"unreadable": f"{type(e).__name__}: {e}"[:200]}
 
@@ -1042,12 +1144,14 @@ def publish(stall_check: bool = False) -> int:
     except BaseException as e:                               # noqa: BLE001 - the beat must go out regardless
         body["release_watch"] = {"unreadable": f"{type(e).__name__}: {e}"[:200]}
     body["list_renewal"] = _list_renewal_beat()
+    body["store_audit"] = _store_audit_beat()
     # the launcher watchdog's own state; /v1/guard-heartbeat copies none of it (that route serves whitelisted counts)
     body["launcher_watchdog"] = _launcher_watchdog_beat()
     body["gus_dbw"] = _gus_dbw_beat()
     body["local_publish"] = _local_publish_beat()
     body["crawlers_not_prepared"] = _not_prepared_beat()
     body["sending_closed"] = _sending_closed_beat()
+    body["crawler_stops"] = _crawler_stops_beat()
     if stall_check:
         body["scheduler_stall"] = _stall_summary()
     data = json.dumps(body, indent=2).encode("utf-8")
@@ -1179,12 +1283,18 @@ def check(max_age_min: float, local: bool = False) -> int:
         print(f"SEC_EDGAR LOCAL RUN: {sec_bad}")
         print("  After T0 sec_edgar is refreshed ONLY by tools/selfhost/run_sec_edgar_local.ps1 (the guard loop); "
               "every day it misses widens the next scan window, up to the 120-day refusal.")
+    stops = crawler_stop_lines(body)                         # printed now, failed below, as sec_bad
+    for line in stops:
+        print(f"CRAWLER STOPPED: {line}")
+    if "crawler_stops" not in body:
+        print("  NOTE: this beat has no `crawler_stops` field - the workstation's checkout of tools/guard_heartbeat.py is "
+              "older, so a crawler that stops at each start is not seen until it is updated.")
     if lane_bad:
         print(f"STATCAN LANE: {lane_bad}")
         print(f"  statcan is refreshed and served ONLY by {_lane_name()} (a guard job); nothing "
               "else in CI judges a run_location=local source.")
         return 1
-    if sec_bad or pass_bad or gate_bad or swap_bad:
+    if sec_bad or stops or pass_bad or gate_bad or swap_bad:
         return 1
 
     print(f"guard heartbeat OK: {age:.1f} min old ({beat.isoformat()}) — {where}"
@@ -1331,6 +1441,14 @@ def check_url(url: str, max_age_min: float, require_sec_edgar: bool = False, req
         else:
             print("  NOTE: the route or the workstation's publisher is older than T0 item B42 - the catalogue swap is "
                   "UNMONITORED from here until both are updated.")
+    # THE CRAWLERS: no switch asks for this answer, so an older publisher is a note only.
+    if body.get("crawlers_ok") is False:
+        print("CRAWLER STOPPED: a crawler ends at each start and loads nothing, or its logs could not be read (its name and "
+              "the reason are on the workstation: python tools/guard_heartbeat.py --check --local)")
+        faults += 1
+    if body.get("crawlers_ok") is None:
+        print("  NOTE: the route or the workstation's publisher does not say whether a crawler has stopped - not seen from "
+              "here until both are updated.")
     if faults:
         print(f"GUARD HEARTBEAT: {faults} fault(s) above; the beat itself is {age:.1f} min old - {jobs}")
         return 1

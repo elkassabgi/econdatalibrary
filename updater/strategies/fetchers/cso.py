@@ -36,6 +36,7 @@ import requests
 from ... import config, blob, merge
 from ..base import NOT_HOSTED_NOTE, Result
 from ._common import CURSOR_CAP, Deadline, Tally, finalize, merge_cursor_map
+from ._state_file import load_state
 from ._vintage import content_hash, UA
 
 # MAX_TABLES bounds how MANY changed matrices a run pulls; this bounds how LONG. CSO's
@@ -477,6 +478,13 @@ def _series_maxes(tbl):
 def update(unit, since) -> Result:
     out_dir = _out_dir()
     tally = Tally()
+    # R36: read through blob — see _write_cursor. A local read here means stored={} on every
+    # runner, which makes every matrix look changed and prevents convergence entirely.
+    cur_path = _cursor_path()
+    stored = load_state(out_dir, os.path.basename(cur_path), SOURCE)
+    held = set(load_state(out_dir, os.path.basename(_held_path()), SOURCE,
+                          "do not delete this file and do not write []: the matrices that CSO does not list are then "
+                          "never asked; make it again with tools/seed_cso_held.py --apply", shape=list))
 
     # 1) Full per-table release-date map (the vintage source).
     cur_upd, err = _collection_updates(COLL_EPOCH, timeout=300)
@@ -494,24 +502,7 @@ def update(unit, since) -> Result:
         return finalize(tally, _total_rows(out_dir), None, source=SOURCE)
 
     # 2) Diff against stored release-date cursor -> NEW or CHANGED matrices.
-    cur_path = _cursor_path()
-    stored = {}
-    # R36: read through blob — see _write_cursor. A local read here means stored={} on every
-    # runner, which makes every matrix look changed and prevents convergence entirely.
-    _raw = blob.read_bytes(cur_path)
-    if _raw:
-        try:
-            stored = json.loads(_raw.decode("utf-8"))
-        except (ValueError, UnicodeDecodeError):
-            stored = {}
-
-    held = set()
-    _rawh = blob.read_bytes(_held_path())
-    if _rawh:
-        try:
-            held = set(json.loads(_rawh.decode("utf-8")) or [])
-        except (ValueError, UnicodeDecodeError):
-            held = set()
+    # (`stored` and `held` were read at the top, before the first request.)
 
     # R510/R511: FOLD IN THE MATRICES ReadCollection DOES NOT LIST.
     # `changed` is built from `cur_upd`, so anything missing from the listing can never be

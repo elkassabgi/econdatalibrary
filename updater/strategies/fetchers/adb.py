@@ -1,93 +1,109 @@
-"""S3 (sdmx_delta) fetcher — Asian Development Bank, KIDB (Key Indicators
-Database), SDMX 3.0 REST API. ADB open-data terms (attribution). No API key.
+"""Asian Development Bank, Key Indicators Database (KIDB), SDMX 3.0 REST API v5. ADB open-data terms (attribution). No API key.
 
-Layout (set by jobs/ingest_adb_kidb.py): ONE parquet per DATAFLOW under
-clean_full/adb/<FLOW>.parquet, long format with schema
-  series_key : "ADB:{FLOW}:{INDICATOR}:{ECONOMY_CODE}"  (exactly 3 colons)
-  obs_date   : date32  (annual -> Dec-31; quarter -> quarter start; month -> month start)
-  value      : float64
-Every on-disk flow is annual (freq A); the fetcher still detects each flow's
-frequency from its stored obs_date stamps so a Q/M flow would be requested with
-the right SDMX FREQ code automatically.
+STORE (first made by jobs/ingest_adb_kidb.py): one parquet for each DATAFLOW OF THE OLD API, clean_full/adb/<FLOW>.parquet, with
+  series_key "ADB:{FLOW}:{INDICATOR}:{ECONOMY_CODE}", obs_date date32 (a year is Dec-31), value float64.
+The same series stands in more than one flow (EO, EO_NA and EO_NA_CURR hold the same GDP); each is a public id and stays one.
 
-DATE-TAIL (cheap delta). One sub-unit per (flow, indicator) the source already
-has on disk. For each flow we read the existing parquet to learn:
-  - the EXACT key columns (series_key, obs_date, value) and key shape,
-  - the flow's frequency (from the obs_date pattern),
-  - the flow's max(obs_date) -> request boundary,
-  - the set of INDICATORS already present (series_key parts[2]) and ECONOMIES
-    (series_key parts[3], used only for the per-economy 504 fallback).
-We then request ONLY newer observations via the SDMX 3.0 native time filter
-  GET /v4/sdmx/data/ADB,{FLOW}/{FREQ}.{IND}.?format=sdmx-csv&startPeriod={boundary}
-where boundary = the YEAR of the flow's max(obs_date). We re-fetch the boundary
-period itself so an in-place revision to the latest value is captured (merge
-dedups the overlap; new wins). The full-flow dump (A..) 504s, so we iterate
-per-indicator (FREQ.{IND}. = all economies for one indicator) exactly as the
-ingester does; on 422/500/504 we fall back to per-economy iteration using the
-economy codes already harvested from disk.
+WHAT WAS WRONG UNTIL 2026-12-24.
+  1. ADB moved the API. /api/v4 answers 404 for everything, and this loader read a 404 as "no data for this indicator".
+     Now a table that does not come is an error, whatever the status is.
+  2. Only the newest stored year was asked, so a revision of an old year never came: 203,262 of 896,439 stored values that ADB
+     still gives had another value (evidence in the pull request).
 
-We REUSE the ingester's enumeration + parse logic verbatim (endpoints, SDMX-CSV
-column mapping, time-period parsing, key construction) — nothing is re-discovered;
-the on-disk parquet is the source of truth for which indicators/economies/freq a
-flow has. New indicators (never landed) are a backfill concern, not a date-tail
-update, so the date-tail intentionally tracks the established on-disk series.
-
-NOTE on the SDMX `updatedAfter` param: the KIDB host rejects it (returns an SDMX
-<message:Error>), so we rely on `startPeriod` alone for the incremental window.
-
-MERGE only via merge.merge_and_write(path, tbl, mode="merge",
-dedup_keys=("series_key","obs_date")) — we never write parquet ourselves; the
-never-shrink invariant preserves existing data on every failure path.
-
-HONEST STATUS (Tally + finalize):
-  added_unit(n)     rows merged for a (flow, indicator) (n>0 new, n==0 net-new but data flowed)
-  empty_unit()      indicator legitimately returned no rows in the window (404, or a
-                    200 with an empty/whitespace body)
-  transient_unit()  timeout / 5xx / 429 / network / unparseable-after-retries -> the
-                    WHOLE run returns 'partial' (orchestrator does NOT stamp success;
-                    a later pass selects the unit again, per base.Strategy.is_due);
-                    existing data left untouched.
-  structural_unit() a 200 with a real SDMX-CSV header but 0 data rows from a BOUNDARY
-                    re-fetch of an indicator that exists on disk (a boundary re-fetch
-                    must re-return at least the boundary period; 0 rows => the
-                    expected SDMX structure is gone) -> DefinitiveError via finalize.
-series_cursors {flow: 'YYYY-MM-DD'} seeded from the on-disk frontier so a frozen
-flow reports its real cursor. empty_window_floor = (#sub-units) - 1.
+NOW. ADB gives each of its 15 top tables whole in one request ("A.." = annual, all indicators, all economies): 15 requests, about
+40 seconds, 547,247 values on 2026-12-24. Every pass reads all of them, so there is no newest-year question.
+  - The table names changed (EO_NA is DF_NA), the codes of indicators and economies mostly did not. A stored series takes
+    today's answer for its indicator and economy.
+  - INDICATORS and ECONOMIES hold the codes that ADB changed. An indicator with ONE new code is followed for every economy: ADB's
+    words of the two codes say the same, and on 2026-12-24 the numbers of 1,083 of 1,154 series agreed; the others were revised.
+    The four indicators of government finance have TWO new codes (general government, and the older form), so there the numbers
+    choose (_agree). A series that fits neither code stays as it is and is named.
+  - NO ROW EVER LEAVES. A stored year that ADB does not give now stays, and the years that ADB gives get its values.
+  - ONE EXCEPTION, _new_base: ADB moved the level of a series that has a base year (or its multiplier), and we hold years that it
+    does not give on the new level. Old and new numbers side by side would show a false step, and no program takes rows out. So
+    the series stays whole as it was, _new_base.json lists it with the years and the ratio, the note of the pass counts it, and
+    a person decides.
+  - THE UNIT IS NOT IN THE NUMBER. ADB sends a unit and a multiplier (a power of 10) for each series, and they differ between
+    economies: 1,000 can be thousands or millions of dollars. _units.json keeps both, and the base years, as ADB sent them; the catalogue takes the
+    public unit from there. A change is listed in _unit_changes.json with its day, because the public unit is then not true any
+    more. Every pass names that list until a person has renewed the public units and emptied it.
+  - An answer much shorter than the largest one until now (_tables.json) is not used.
+  - The names of the changed series are kept in _changed.json before each file is written, until the pass is finished: a pass that is stopped
+    after 30 of 54 files must not leave 30 files whose CSVs nobody makes.
 """
 from __future__ import annotations
+
 import csv
 import datetime as dt
 import io
+import json
+import math
 import os
 import re
+import statistics
 import time
 
 import pyarrow as pa
-import pyarrow.compute as pc
 import requests
 
-from ... import config, blob, merge
-from ...errors import TransientError, DefinitiveError
+from ... import blob, config, merge
+from ...errors import DefinitiveError, TransientError
 from ..base import Result
-from ._common import (CURSOR_CAP, SWEEP_DAYS, Deadline, RotationCycle, Tally, cursors_from_table, finalize,
-                      load_rotation, merge_cursor_map, rotate_after, save_rotation)
+from ._common import (CURSOR_CAP, Deadline, Tally, finalize, load_rotation, merge_cursor_map, rotate_after,
+                      save_rotation)
 
-# Minutes adb may spend before deferring the remaining flows to a later pass.
-BUDGET_MIN = 25
+BUDGET_MIN = 25       # for the requests; the merges after them take about a minute
 SOURCE = "adb"
-BASE = "https://kidb.adb.org/api"
+BASE = "https://kidb.adb.org/api/v5/sdmx/data/ADB,DF_"
+TABLES = ("PPSI", "LFE", "NA", "PI", "ENE", "ENV", "PRI", "MF", "GOV", "GLOB", "TC", "IL", "ER", "EXT", "SDG")
 UA = {"User-Agent": "Econ-Fin Data Library admin@hfdatalibrary.com"}
 DEDUP = ("series_key", "obs_date")
-RATE = 0.6            # polite delay between data requests
-MAX_ATTEMPTS = 4
+RATE = 2.0            # seconds between two requests
+MAX_ATTEMPTS = 3
 TIMEOUT = 180
-BAN_COOLDOWN = 90     # seconds to wait out a 403 "temporarily banned" anti-abuse throttle
+BAN_COOLDOWN = 90     # seconds to wait after a 403 "temporarily banned" (a rate limit, not a refusal)
+SHORT = 0.8           # an answer with less than this share of the values of the largest one until now is not used
+SIZES, WAITING, CHANGED = "_tables.json", "_new_base.json", "_changed.json"
+UNITS, UNIT_CHANGES = "_units.json", "_unit_changes.json"
+COLUMNS = {"INDICATOR", "ECONOMY_CODE", "TIME_PERIOD", "OBS_VALUE", "UNIT", "UNIT_MULT"}
+
+ECONOMIES = {"NAU": "NRO"}      # ADB's code of Nauru (its name in the list is now Naoero)
+# our indicator code: the codes that ADB uses now. The second one is for economies whose accounts follow the older manual.
+INDICATORS = {
+    "DT_DOD_DECT_CD_RT_PS": ("DT_DOD_DECT_CD",),
+    "DT_DOD_DECT_GN_ZS_RT_PS": ("DT_DOD_DECT_GN_ZS",),
+    "DT_DOD_DPPG_CD_RT_PS": ("DT_DOD_DPPG_CD",),
+    "ENDA_XDC_USD_RATE": ("ENDA_XDC_USD_RATE_AP",),
+    "FMDMB_OD_XDC_PS": ("FMIR_LIBM_OD_XDC_PS",),
+    "FMIR_DC_CNFPE_XDC_PS": ("FMIR_DC_CPNFC_XDC_PS",),
+    "FMS_OTS_XDC_PS": ("FMIR_LIBM_SOTS_XDC_PS",),
+    "GEFTE_E_XGDP_RT_PS": ("GEFTE_E_XGDP_PS",),
+    "GEFTE_H_XGDP_RT_PS": ("GEFTE_H_XGDP_PS",),
+    "GEFTE_SP_XGDP_RT_PS": ("GEFTE_SP_XGDP_PS",),
+    "GRT_G14_GG_XGDP_RT_PS": ("GRT_G14_GG_XGDP_PS", "GTRG_CRT_G86_XGDP_PS"),
+    "GR_G14_GG_XGDP_RT_PS": ("GR_G14_GG_XGDP_PS", "GTRG_TR_G86_XGDP_PS"),
+    "GXCNL_G14_GG_XGDP_RT_PS": ("GXCNL_G14_GG_XGDP_PS", "GOBSD_G86_XGDP_PS"),
+    "GX_G14_GG_XGDP_RT_PS": ("GX_G14_GG_XGDP_PS", "GTENL_TE_G86_XGDP_PS"),
+    "NCGG_PTX_RT_PS": ("NCGG_PTX_PS",),
+    "NCGG_XGDP_RT_PS": ("NCGG_XGDP_PS",),
+    "NC_HFC_PTX_RT_PS": ("NC_HFC_PTX_PS",),
+    "NC_HFC_XGDP_RT_PS": ("NC_HFC_XGDP_PS",),
+    "NGDPSO_AGR_XGDP_RT_PS": ("NGDPSO_AGR_XGDP_PS",),
+    "NGDPSO_IND_XGDP_RT_PS": ("NGDPSO_IND_XGDP_PS",),
+    "NGDPSO_SER_XGDP_RT_PS": ("NGDPSO_SER_XGDP_PS",),
+    "NGDPVA_AGR_R_PTX_RT_PS": ("NGDPVA_R_ISIC4_A_PC_CP_A_PT",),
+    "NGDPVA_IND_R_PTX_RT_PS": ("NGDPVA_IND_R_PTX_PS",),
+    "NGDPVA_SER_R_PTX_RT_PS": ("NGDPVA_SER_R_PTX_PS",),
+    "NGDP_R_PTX_RT_PS": ("NGDP_R_PTX_PS",),
+    "NIF_GDS_XGDP_RT_PS": ("NIF_GDS_XGDP_PS",),
+    "NINV_XGDP_RT_PS": ("NINV_XGDP_PS",),
+    "NI_PTX_RT_PS": ("NI_PTX_PS",),
+    "NI_XGDP_RT_PS": ("NI_XGDP_PS",),
+}
 
 
-# --------------------------------------------------------------------------- #
-# time-period parsing (verbatim from jobs/ingest_adb_kidb.py)
-# --------------------------------------------------------------------------- #
 def _parse_tp(s: str) -> dt.date | None:
+    """verbatim from jobs/ingest_adb_kidb.py"""
     t = (s or "").strip()
     try:
         m = re.fullmatch(r"(\d{4})", t)
@@ -107,425 +123,270 @@ def _parse_tp(s: str) -> dt.date | None:
     return None
 
 
-def _parse_sdmx_csv(text: str, flow: str) -> tuple[list[tuple[str, dt.date, float]], set[str], bool]:
-    """Parse SDMX-CSV into (rows, economies_seen, had_header).
-
-    rows are (series_key, obs_date, value) built EXACTLY as the ingester builds
-    them: "ADB:{FLOW}:{INDICATOR}:{ECONOMY_CODE}". had_header is True iff the body
-    parsed as a real SDMX-CSV table (fieldnames present incl. TIME_PERIOD+OBS_VALUE)
-    — used to distinguish a structural break (real header, 0 data rows) from a
-    legitimately-empty body.
-    """
-    out: list[tuple[str, dt.date, float]] = []
-    ecos: set[str] = set()
-    try:
-        rdr = csv.DictReader(io.StringIO(text))
-        if not rdr.fieldnames:
-            return out, ecos, False
-        cols = {c.upper().strip(): c for c in rdr.fieldnames if c}
-        c_tp = cols.get("TIME_PERIOD")
-        c_val = cols.get("OBS_VALUE") or cols.get("VALUE")
-        c_ind = cols.get("INDICATOR") or cols.get("INDICATOR_CODE") or cols.get("SERIES")
-        c_eco = (cols.get("ECONOMY_CODE") or cols.get("ECONOMY") or
-                 cols.get("REF_AREA") or cols.get("COUNTRY"))
-        if not c_tp or not c_val:
-            return out, ecos, False
-        had_header = True
-        for row in rdr:
-            d = _parse_tp(row.get(c_tp, ""))
-            if d is None:
-                continue
-            raw = (row.get(c_val) or "").strip()
-            if not raw:
-                continue
-            try:
-                v = float(raw)
-            except ValueError:
-                continue
-            if v != v:   # NaN
-                continue
-            ind = (row.get(c_ind) or "").strip() if c_ind else ""
-            eco = (row.get(c_eco) or "").strip() if c_eco else ""
-            if eco:
-                ecos.add(eco)
-            out.append((f"ADB:{flow}:{ind}:{eco}", d, v))
-        return out, ecos, had_header
-    except Exception:
-        # An unparseable body that still looked non-trivial -> treat as no header
-        # (caller decides transient vs empty from the HTTP context).
-        return out, ecos, False
+def _parse(text: str) -> tuple[dict, dict] | None:
+    """({(indicator, economy): {date: value}}, {(indicator, economy): "unit multiplier base years"}) of one SDMX-CSV answer; None if it is not that
+    table (ADB sends its error messages as XML with status 200). ADB gives some values twice, once rounded: the one with more
+    digits is taken."""
+    rdr = csv.DictReader(io.StringIO(text))
+    if not COLUMNS <= set(rdr.fieldnames or ()):
+        return None
+    out, unit, digits, base = {}, {}, {}, {}
+    for row in rdr:
+        d, raw = _parse_tp(row["TIME_PERIOD"]), (row["OBS_VALUE"] or "").strip()
+        try:
+            v = float(raw)
+        except ValueError:
+            continue
+        k = (row["INDICATOR"], row["ECONOMY_CODE"])
+        if d is None or v != v or len(raw) < digits.get((k, d), 0):
+            continue
+        digits[k, d] = len(raw)
+        out.setdefault(k, {})[d] = v
+        unit[k] = f'{row["UNIT"] or "-"} {row["UNIT_MULT"] or 0}'      # "USD 6" = millions of US dollars
+        if row.get("BASE_YEAR"):                         # only for the list of units: a table without this column is still read
+            base.setdefault(k, set()).add(row["BASE_YEAR"].strip())      # one series can have more than one
+    return out, {k: " ".join((u, *(["; ".join(sorted(base[k]))] if k in base else []))) for k, u in unit.items()}
 
 
-# --------------------------------------------------------------------------- #
-# HTTP
-# --------------------------------------------------------------------------- #
-def _get(sess: requests.Session, url: str):
-    """GET with retry/backoff.
-
-    Returns:
-      (text, 200)                 -> 200 body
-      (None, 404)                 -> not found (legitimately empty for this sub-unit)
-    Raises:
-      TransientError              -> timeout / 5xx / 429 / network after the budget,
-                                     OR a 403 "temporarily banned" anti-abuse throttle
-      DefinitiveError             -> other hard 4xx (400/422 handled by caller as fallback signal)
-    For 400/422 we return (None, status) so the caller can trigger the per-economy
-    fallback (the full-economy query is sometimes rejected for big flows).
-
-    NOTE: the KIDB host responds to aggressive clients with HTTP 403 and a body
-    "You have been temporarily banned." This is a RATE-LIMIT cooldown, not a
-    permanent authorization failure, so it is treated as TransientError (with a
-    long backoff) — never a DefinitiveError — so the run surfaces 'partial' and
-    is selected again by a later pass instead of laundering a throttle into a quiet no_change.
-    """
-    last = None
+def _table(sess, name: str) -> tuple[dict, dict]:
+    """One whole table. Raises TransientError (try in a later pass) or DefinitiveError (the address or the form changed)."""
     for attempt in range(MAX_ATTEMPTS):
         try:
-            r = sess.get(url, headers=UA, timeout=TIMEOUT)
-        except (requests.Timeout, requests.ConnectionError) as e:
-            last = str(e)[:120]
-            if attempt == MAX_ATTEMPTS - 1:
-                raise TransientError(f"adb GET {url[-80:]}: {last}")
-            time.sleep(min(5 * (attempt + 1), 30))
-            continue
-        if r.status_code == 200:
-            return r.text, 200
-        if r.status_code == 404:
-            return None, 404
-        if r.status_code in (400, 422):
-            return None, r.status_code          # caller -> per-economy fallback
-        if r.status_code == 403 and "temporarily banned" in (r.text or "").lower():
-            # Anti-abuse cooldown: back off hard, then give up as transient.
-            last = "HTTP 403 temporarily banned"
-            if attempt == MAX_ATTEMPTS - 1:
-                raise TransientError(f"adb GET {url[-80:]}: {last}")
-            time.sleep(BAN_COOLDOWN)
-            continue
-        if r.status_code == 429:
-            if attempt == MAX_ATTEMPTS - 1:
-                raise TransientError(f"adb GET {url[-80:]}: HTTP 429")
-            time.sleep(60)
-            continue
-        if r.status_code in (500, 502, 503, 504):
-            last = f"HTTP {r.status_code}"
-            if attempt == MAX_ATTEMPTS - 1:
-                raise TransientError(f"adb GET {url[-80:]}: {last}")
-            time.sleep(min(5 * (attempt + 1), 30))
-            continue
-        # other hard 4xx
-        raise DefinitiveError(f"adb GET {url[-80:]}: HTTP {r.status_code}")
-    raise TransientError(f"adb GET {url[-80:]}: {last}")
+            r = sess.get(f"{BASE}{name}/A..?format=sdmx-csv", headers=UA, timeout=TIMEOUT)
+        except requests.RequestException as e:
+            why, wait = type(e).__name__, 5 * (attempt + 1)
+        else:
+            why = f"HTTP {r.status_code}"
+            if r.status_code == 200:
+                got = _parse(r.content.decode("utf-8-sig", "replace"))
+                if got is None:
+                    raise DefinitiveError(f"adb DF_{name}: 200, but not the SDMX-CSV table: {r.text[:120]!r}")
+                return got
+            if r.status_code == 403 and "temporarily banned" in (r.text or "").lower():
+                wait = BAN_COOLDOWN
+            elif r.status_code == 429:
+                wait = 60
+            elif r.status_code >= 500:
+                wait = 5 * (attempt + 1)
+            else:                                        # a 404 too: these are ADB's own top tables, never "no data"
+                raise DefinitiveError(f"adb DF_{name}: {why} - ADB does not give this table at our address")
+        if attempt < MAX_ATTEMPTS - 1:
+            time.sleep(wait)
+    raise TransientError(f"adb DF_{name}: {why}")
 
 
-def _harvest_indicator(sess, flow: str, freq: str, ind: str, start_period: int,
-                       economies: list[str]) -> tuple[list, bool]:
-    """Fetch one indicator (all economies) for a flow from start_period forward.
+def _agree(old: dict, new: dict, part: float) -> bool:
+    """Is `new`, an answer under one of two new codes, this series? At least 3 common years, half of them equal within `part` or 0.05."""
+    com = [d for d in old if d in new]
+    return len(com) >= 3 and 2 * sum(abs(new[d] - old[d]) <= max(part * abs(old[d]), 0.05) for d in com) >= len(com)
 
-    Returns (rows, had_header). On a full-economy 400/422 (or a 504 surfaced as a
-    TransientError), retry per-economy using the harvested economy codes — exactly
-    the ingester's fallback path. had_header reflects whether ANY successful 200
-    response carried a real SDMX-CSV header (used for the structural check).
-    """
-    q = f"{BASE}/v4/sdmx/data/ADB,{flow}/{freq}.{ind}.?format=sdmx-csv&startPeriod={start_period}"
-    text, status = _get(sess, q)
-    time.sleep(RATE)
-    if status == 200 and text is not None:
-        rows, _ecos, had_header = _parse_sdmx_csv(text, flow)
-        if had_header:
-            return rows, True
-        # 200 but no SDMX header (rare) -> fall through to per-economy fallback
-    if status == 404:
-        return [], False
 
-    # 400/422 (or empty/non-tabular 200) -> per-economy fallback if we know economies.
-    if not economies:
-        return [], False
-    rows: list = []
-    any_header = False
-    for eco in economies:
-        eq = (f"{BASE}/v4/sdmx/data/ADB,{flow}/{freq}.{ind}.{eco}"
-              f"?format=sdmx-csv&startPeriod={start_period}")
-        t2, s2 = _get(sess, eq)
+def _new_base(ind: str, unit: str, old: dict, new: dict) -> float | None:
+    """The ratio new/old, if old years that only we have must not stand beside ADB's numbers of today; else None.
+    A unit with a base year (an index, constant dollars, accounts at constant prices): the common year nearest to such an old
+    year, or the middle of all common years, moved by more than 5 %. Any unit: a new multiplier (5 or more common years, one
+    ratio, a power of 10, 1,000 or more). Percentages, shares and counts have no base year: a revised one is a revision."""
+    r = {d: new[d] / old[d] for d in old if d in new and old[d]}
+    if not r:
+        return None
+    m = statistics.median(r.values())
+    if unit == "INDEX" or unit.startswith("CONST_") or ("_R_" in ind and re.fullmatch("[A-Z]{3}", unit) and unit != "PCT"):
+        seams = [r[min(r, key=lambda d, y=y: abs((d - y).days))] for y in old if y not in new]
+        return next((x for x in (*seams, m) if abs(x - 1) > 0.05), None)
+    if m <= 0 or len(r) < 5 or sum(abs(x / m - 1) <= 0.05 for x in r.values()) < 0.9 * len(r):
+        return None
+    p = math.log10(m)
+    return m if abs(p) > 2.9 and abs(p - round(p)) < 0.02 else None
+
+
+def _answer(ind: str, eco: str, old: dict, now: dict) -> tuple | None:
+    """The key of ADB's series for a stored one, or None."""
+    e = eco if (ind, eco) in now else ECONOMIES.get(eco, eco)
+    codes = (ind, *INDICATORS.get(ind, ()))
+    given = [(i, e) for i in codes if (i, e) in now]
+    if not given or given[0][0] == ind or len(codes) == 2:
+        return given[0] if given else None
+    # government finance: the code that agrees within 1 %, else within 5 % (these shares of GDP were revised with the GDP)
+    return next((k for part in (0.01, 0.05) for k in given if _agree(old, now[k], part)), None)
+
+
+def _json(path: str) -> dict:
+    """A sidecar; {} only when there is none. One that cannot be read is an error, or it would be written over."""
+    b = blob.read_bytes(path)
+    if b is None:
+        return {}
+    try:
+        got = json.loads(b)
+    except ValueError as e:
+        raise DefinitiveError(f"adb: {os.path.basename(path)} cannot be read ({e}); nothing was written") from None
+    if not isinstance(got, dict):
+        raise DefinitiveError(f"adb: {os.path.basename(path)} is not a table; nothing was written")
+    return got
+
+
+def _write_json(path: str, obj: dict) -> None:
+    blob.write_bytes_atomic(path, json.dumps(obj, sort_keys=True).encode())
+
+
+def _pull(out_dir: str, tally: Tally) -> tuple[dict, dict, bool]:
+    """(all numbers of today, their units, did every table come). A table that did not come is named in the tally; if none came because
+    the address or the form changed, that is an error of the source."""
+    now, units, sizes, came, broken = {}, {}, _json(os.path.join(out_dir, SIZES)), 0, []
+    sess, deadline = requests.Session(), Deadline(minutes=BUDGET_MIN)
+    for name in rotate_after(list(TABLES), load_rotation(out_dir)):
+        if deadline.spent():
+            tally.deferred_unit(f"DF_{name}")                 # 15 requests: a later pass asks all tables again
+            continue
+        try:
+            got, unit = _table(sess, name)
+        except TransientError as e:
+            tally.transient_unit(str(e))
+            continue
+        except DefinitiveError as e:
+            broken.append(str(e))
+            tally.transient_unit(str(e))
+            continue
+        n = sum(map(len, got.values()))
+        if not n or n < SHORT * sizes.get(name, 0):
+            tally.transient_unit(f"DF_{name}: {n:,} values, {sizes.get(name, 0):,} before - not used")
+            continue
+        now.update(got)
+        units.update(unit)
+        sizes[name] = max(n, sizes.get(name, 0))
+        came += 1
+        save_rotation(out_dir, name)
         time.sleep(RATE)
-        if s2 == 200 and t2 is not None:
-            r2, _e2, h2 = _parse_sdmx_csv(t2, flow)
-            any_header = any_header or h2
-            rows.extend(r2)
-        # 404/400/422 per economy -> just that economy is empty
-    return rows, any_header
+    if broken and not came:
+        raise DefinitiveError(f"adb: no table came; {len(broken)} answers say that the address or the form changed: {broken[0]}")
+    if came:
+        _write_json(os.path.join(out_dir, SIZES), sizes)
+    print(f"[adb] {came} of {len(TABLES)} tables, {sum(map(len, now.values())):,} values, {len(now):,} series", flush=True)
+    return now, units, came == len(TABLES)
 
 
-# --------------------------------------------------------------------------- #
-# per-flow on-disk inspection
-# --------------------------------------------------------------------------- #
-def _infer_freq(dates) -> str:
-    """Map a flow's obs_date stamps to the SDMX FREQ code the ingester used.
-
-    annual  -> all (month,day)==(12,31)
-    quarterly -> all day==1 and month in {1,4,7,10}
-    monthly -> all day==1
-    default -> 'A' (every on-disk flow is annual; this is a safe fallback).
-    """
-    md = {(d.month, d.day) for d in dates if d is not None}
-    if not md:
-        return "A"
-    if md <= {(12, 31)}:
-        return "A"
-    if all(d == 1 for (_m, d) in md) and all(m in (1, 4, 7, 10) for (m, _d) in md):
-        return "Q"
-    if all(d == 1 for (_m, d) in md):
-        return "M"
-    return "A"
+def _keep_units(out_dir: str, units: dict) -> int:
+    """Write the units of this pass and list each one that is not the one of the pass before. (length of the list that a person has not emptied)."""
+    path = os.path.join(out_dir, UNITS)
+    was = _json(path)
+    now = {**was, **{f"{i}:{e}": u for (i, e), u in units.items()}}
+    waits = _json(os.path.join(out_dir, UNIT_CHANGES))
+    moved = {k: [waits[k][0] if k in waits else was[k], u, dt.date.today().isoformat()] for k, u in now.items() if k in was and was[k] != u}
+    if moved:                                            # the list first: a stop between the two writes only lists them again
+        _write_json(os.path.join(out_dir, UNIT_CHANGES), {**waits, **moved})
+        print(f"[adb] unit, multiplier or base year changed ({len(moved)}): " + ", ".join(f"{k} {a} -> {b}" for k, (a, b, _d) in sorted(moved.items())), flush=True)
+    if now != was:
+        _write_json(path, now)
+    return len({**waits, **moved})
 
 
-def _flow_layout(path: str):
-    """Return (indicators: list[str], economies: list[str], freq: str,
-              max_date: dt.date|None) learned from the on-disk parquet.
+def _renew(path: str, now: dict, units: dict, seen: dict, book) -> tuple[int, str | None, int, dict]:
+    """One stored file. (rows of the file after it, last date, new rows, {series: (last changed date, last date)}).
+    book() gets the last one before the write: a pass that stops after the write must not lose the names."""
+    t = blob.read_table(path, columns=["series_key", "obs_date", "value"])
+    old: dict[str, dict] = {}
+    for k, d, v in zip(t["series_key"].to_pylist(), t["obs_date"].to_pylist(), t["value"].to_pylist()):
+        old.setdefault(k, {})[d] = v
+    rows, changed, rows_new = [], {}, 0
+    for k, have in old.items():
+        ind, eco = k.split(":", 3)[2:]
+        at = _answer(ind, eco, have, now)
+        if at is None:
+            seen["still"].setdefault(ind, set()).add(k)
+            continue
+        seen["held"].add(at)
+        got = now[at]
+        only = [d for d in have if d not in got]
+        name = units.get(at, "").split(" ")[0]
+        factor = _new_base(ind, name, have, got) if only else None
+        if factor:
+            seen["waiting"][k] = {"new_to_old": round(factor, 6), "unit": name, "years_only_here": sorted(d.isoformat() for d in only)}
+            continue
+        diff = [d for d, v in got.items() if have.get(d) != v]
+        if diff:
+            rows += [(k, d, got[d]) for d in diff]
+            rows_new += sum(d not in have for d in diff)
+            changed[k] = (max(diff).isoformat(), max(max(have), max(got)).isoformat())
+    if not rows:
+        return t.num_rows, None, 0, {}
+    book(changed)
+    new = pa.table({"series_key": pa.array([r[0] for r in rows], pa.string()),
+                    "obs_date": pa.array([r[1] for r in rows], pa.date32()),
+                    "value": pa.array([r[2] for r in rows], pa.float64())})
+    # The guard counts the new rows apart: every stored row AND every new one must be there, or nothing is written. (A share of
+    # the old size would let new rows hide lost ones.)
+    want = sum(map(len, old.values())) + rows_new
+    n, last = merge.merge_and_write(path, new, mode="merge", dedup_keys=DEDUP, min_ratio=(want - 0.5) / t.num_rows)
+    return n, last, rows_new, changed
 
-    Key columns are fixed by the layout: series_key, obs_date, value; series_key
-    splits as ADB:FLOW:IND:ECO (exactly 3 colons), so parts[2]=IND, parts[3]=ECO.
-    """
-    t = blob.read_table(path, columns=["series_key", "obs_date"])
-    if t.num_rows == 0:
-        return [], [], "A", None
-    inds, ecos = set(), set()
-    for k in set(t.column("series_key").to_pylist()):
-        parts = k.split(":")
-        if len(parts) == 4:
-            if parts[2]:
-                inds.add(parts[2])
-            if parts[3]:
-                ecos.add(parts[3])
-    dates = t.column("obs_date").to_pylist()
-    freq = _infer_freq(dates)
-    mx = pc.max(t.column("obs_date")).as_py()
-    if isinstance(mx, dt.datetime):
-        mx = mx.date()
-    return sorted(inds), sorted(ecos), freq, mx
 
-
-# --------------------------------------------------------------------------- #
-# contract entry point
-# --------------------------------------------------------------------------- #
 def update(unit, since) -> Result:
     out_dir = config.source_dir(SOURCE)
-
-    # blob-routed enumeration: the flow set must be visible under AQUEDUCT_BACKEND=r2
-    # (the local store dir is absent on a CI runner).
-    pfiles = [f for f in blob.list_parquets(out_dir) if not f.startswith("_")]
-    if not pfiles:
+    # blob-routed: the local store dir is absent on a CI runner
+    files = [f for f in blob.list_parquets(out_dir) if not f.startswith("_")]
+    if not files:
         raise DefinitiveError(f"no adb parquet files under {out_dir}")
-
-    sess = requests.Session()
-    sess.headers.update(UA)
     tally = Tally()
-    total = 0
-    maxd: dt.date | None = None
-    # TWO SEPARATE THINGS THAT USED TO BE ONE DICT.
-    #
-    # flow_max is {flow: max obs_date} — per-flow freshness, and the fallback for
-    # last_obs. It is keyed by FLOW because that is the unit this fetcher iterates.
-    #
-    # cursors is the §5.7 changed-series set and MUST be keyed by the store's
-    # series_key, because orchestrate._catalog_ids_for rebuilds the catalog id as
-    # "<source>:" + key. Reporting flow codes there mapped 9 keys against 53,458
-    # catalogued series, so coherence was never met and adb reported `partial` every
-    # run with its published CSVs drifting from the parquet (measured 2026-08-02).
-    # adb's stored key is already exactly right — "ADB:EGELC:AOMPC_BBL:AUS", and
-    # "adb:" + that IS the catalog id — so the changed set is read back from each
-    # rewritten flow parquet, the same way fed_board/fhfa/zillow/bis do it.
-    flow_max: dict[str, str] = {}
-    cursors: dict[str, str] = {}
+    changed = _json(os.path.join(out_dir, CHANGED))      # of a pass that was stopped; {} after a finished one
+    left = bool(changed)
+    now, units, all_came = _pull(out_dir, tally)
+    unit_moved = _keep_units(out_dir, units)
+    total, last, cursors, note = 0, None, {}, ""
+    seen = {"held": set(), "still": {}, "waiting": {}}
 
-    # Wall-clock budget. adb is not broken -- its fetch() correctly refuses to retry
-    # 400/404/422 -- it is simply SLOW: a 240 s timeout x 3 attempts across many
-    # dataflow x indicator requests. Measured locally at 24 minutes and still going,
-    # at 0.16 GB RSS (IO-bound, not memory). orchestrate.py runs sources serially, so
-    # that stalls everything behind it inside a 300-minute job ceiling. Same contract
-    # as worldbank_esg: stop starting NEW flows, keep the unfinished ones' existing
-    # rows in the total, report partial, do not advance the vintage.
-    deadline = Deadline(minutes=BUDGET_MIN)
-    capped = False
+    def book(moved: dict) -> None:
+        nonlocal left
+        left = True
+        changed.update({k: v[0] for k, v in moved.items()})
+        _write_json(os.path.join(out_dir, CHANGED), changed)
 
-    # R190 — AND THE COMMENT ABOVE SAYS "the same as worldbank_esg", WHICH WAS TRUE INCLUDING
-    # THE BUG. blob.list_parquets sorts, so every run began at the same flow and stopped in the
-    # same place; the flows past that point were deferred for ever while the run reported
-    # `partial` with a reassuring reason. Measured on the store 2026-08-03: exactly two blocks —
-    # 10 files written 2026-07-30 from EGELC.parquet, then 44 untouched since 2026-07-15
-    # starting at EO_NA_CONST.parquet. A clean contiguous tail is the signature; scattered
-    # staleness would have meant selection by change, which this does not do.
-    #
-    # AND A STOPPED PASS WAS BOOKED CLEAN: nothing here was tallied as left, so the source waited a year. The passes
-    # now share one cycle: a stopped pass is partial, and the next one asks only what is left. An annual source gives
-    # young_days=0: there no rest ends in ok.
-    n_all = len(pfiles)
-    cycle = RotationCycle(out_dir, pfiles, sweep_days=SWEEP_DAYS, young_days=0)
-    total += sum(blob.row_count(os.path.join(out_dir, f)) for f in pfiles if cycle.done(f))
-    pfiles = [f for f in rotate_after(pfiles, load_rotation(out_dir)) if not cycle.done(f)]
-
-    for i, fn in enumerate(pfiles):
-        if deadline.spent():
-            capped = True
-            deferred = pfiles[i:]
-            total += sum(blob.row_count(os.path.join(out_dir, f)) for f in deferred)
-            print(f"[adb] budget of {BUDGET_MIN} min spent after "
-                  f"{deadline.elapsed_min():.1f} min; deferring {len(deferred)} "
-                  f"of {len(pfiles)} flows to a later pass (resuming after "
-                  f"{pfiles[i - 1] if i else '(none)'})", flush=True)
-            break
-        # AFTER the deferral check: the bookmark records what was WORKED ON, never something
-        # deferred — otherwise the next run skips the very flow the deferral promised to return
-        # to. Written per flow, not once at the end, because the orchestrator's 45-minute cap
-        # KILLS a source rather than breaking its loop, and a kill before an end-of-function
-        # save loses the bookmark (R273).
-        save_rotation(out_dir, fn)
-        cycle.step(fn, tally)
-        flow = fn[:-len(".parquet")]
+    for fn in files:
         path = os.path.join(out_dir, fn)
-        before = blob.row_count(path)
-
+        if not now:
+            total += blob.row_count(path)
+            continue
         try:
-            inds, economies, freq, mx = _flow_layout(path)
-        except Exception as e:  # noqa: BLE001
-            # Unreadable existing file: leave it untouched, keep its rows in total,
-            # and surface honestly as a transient sub-failure (retried by a later pass).
-            tally.transient_unit(
-                f"{os.path.basename(path)}: existing file unreadable — {type(e).__name__}")
-            total += before
+            n, md, rows_new, moved = _renew(path, now, units, seen, book)
+        except Exception as e:                           # noqa: BLE001 - one file must not lose the names of the others
+            if type(e).__name__ == "UnitTimeout" or merge._interrupted(e) or merge._unit_timeout_fired():
+                raise
+            tally.transient_unit(f"{fn}: {type(e).__name__}: {str(e)[:120]}")
             continue
-
-        # Seed this flow's freshness from the on-disk frontier so a frozen/untouched
-        # flow still reports its real date. This is NOT the §5.7 changed set — an
-        # untouched flow has no changed series and must not claim any.
-        if mx is not None:
-            flow_max[flow] = mx.isoformat()
-
-        if not inds or mx is None:
-            # No usable on-disk series to date-tail (shouldn't happen for a real
-            # flow): nothing to request; keep existing rows.
-            tally.empty_unit()
-            total += before
-            continue
-
-        # Re-fetch from the boundary YEAR (inclusive) so a same-year revision to the
-        # latest value is captured; merge dedups the overlap (new wins on revision).
-        start_period = mx.year
-
-        flow_rows: list[tuple[str, dt.date, float]] = []
-        flow_transient = False
-        flow_structural = False
-        flow_had_data = False        # any 200 with a real SDMX header
-
-        for ind in inds:
-            try:
-                rows, had_header = _harvest_indicator(
-                    sess, flow, freq, ind, start_period, economies)
-            except TransientError:
-                # One flaky indicator must not strand the rest of the source.
-                # Record at the FLOW level and stop this flow's iteration; the whole
-                # run becomes 'partial'.
-                flow_transient = True
-                break
-            except DefinitiveError:
-                # Hard 4xx on a single indicator URL — treat as a structural signal
-                # for this flow (the expected SDMX endpoint shape is gone).
-                flow_structural = True
-                break
-            if had_header:
-                flow_had_data = True
-            flow_rows.extend(rows)
-
-        if flow_transient:
-            # -> partial; existing data untouched
-            tally.transient_unit(f"{os.path.basename(path)}: a request failed this flow")
-            total += before
-            continue
-        if flow_structural:
-            # -> DefinitiveError in finalize()
-            tally.structural_unit(f"{os.path.basename(path)}: schema break in this flow")
-            total += before
-            continue
-
-        # Keep only observations >= the stored boundary year (defensive; the API is
-        # already bounded by startPeriod). Build the new table identically to the
-        # ingester's schema.
-        seen: set[tuple[str, dt.date]] = set()
-        keys: list[str] = []
-        dates: list[dt.date] = []
-        vals: list[float] = []
-        for k, d, v in flow_rows:
-            if d.year < start_period:
-                continue
-            tok = (k, d)
-            if tok in seen:
-                continue
-            seen.add(tok)
-            keys.append(k)
-            dates.append(d)
-            vals.append(v)
-
-        if not keys:
-            # 200(s) with a real SDMX header but 0 data rows on a BOUNDARY re-fetch of
-            # indicators that EXIST on disk -> the boundary period itself failed to
-            # re-return: a structural break, not a quiet tail. If we never saw a real
-            # header (all 404/empty bodies), it's legitimately empty.
-            if flow_had_data and before > 0:
-                tally.structural_unit(
-                    f"{os.path.basename(path)}: real SDMX header, 0 data rows on a boundary "
-                    f"re-fetch over {before:,} stored")
-            else:
-                tally.empty_unit(f"{os.path.basename(path)}: no real header, legitimately empty")
-            total += before
-            continue
-
-        new_tbl = pa.table({
-            "series_key": pa.array(keys, pa.string()),
-            "obs_date":   pa.array(dates, pa.date32()),
-            "value":      pa.array(vals, pa.float64()),
-        })
-        n, md = merge.merge_and_write(path, new_tbl, mode="merge", dedup_keys=DEDUP)
         total += n
-        # A flow whose boundary re-fetch returned real rows is a SUCCESSFUL sub-unit
-        # (data flowed), even when every row is at/below the stored boundary and the
-        # merge nets zero new rows — a healthy idempotent re-run. We therefore mark it
-        # added_unit(len(keys)) so it does NOT feed the all-empty structural floor in
-        # finalize(); otherwise a perfectly healthy steady-state (every flow re-returns
-        # its boundary year, zero net-new) would have empty==attempted and wrongly raise
-        # DefinitiveError. The REAL net-new delta is reflected in obs (total) and the note.
-        tally.added_unit(len(keys))
-        # §5.7: report the SERIES we just merged — taken from new_tbl, NOT read back
-        # from the whole parquet. The parquet holds all history, so reading it back
-        # would mark every series changed on every run and trigger a full re-derive
-        # each tick. new_tbl is exactly the boundary-year re-fetch, which is the
-        # honest changed set: it covers same-year REVISIONS (merge lets new win) as
-        # well as genuinely new rows, and excludes untouched history. Same pattern as
-        # the bls fetcher.
-        merge_cursor_map(cursors,
-                         cursors_from_table(new_tbl, cap=CURSOR_CAP,
-                                            key_col="series_key"),
-                         cap=CURSOR_CAP)
-        if md:
-            flow_max[flow] = md
-            mdd = dt.date.fromisoformat(md)
-            if maxd is None or mdd > maxd:
-                maxd = mdd
+        last = max(filter(None, (last, md)), default=None)
+        if not moved:
+            tally.empty_unit(f"{fn}: nothing changed")
+            continue
+        merge_cursor_map(cursors, {k: v[1] for k, v in moved.items()}, cap=CURSOR_CAP)
+        if rows_new:
+            tally.added_unit(rows_new, fn)
+        else:
+            tally.revised_unit(fn)
 
-    last_obs = maxd.isoformat() if maxd is not None else (
-        max(flow_max.values()) if flow_max else (since or None))
-
-    if len(cursors) >= CURSOR_CAP:
-        print(f"[{SOURCE}] cursor set hit the {CURSOR_CAP:,} cap — further changed "
-              f"series are not individually reported; adb has 53,458 catalogued "
-              f"series, so the remainder relies on the orchestrator's derive-all path",
-              flush=True)
-
-    cycle.step(None, tally)
-    if capped:
-        cycle.defer_unvisited(tally, label=lambda f: f[:-len(".parquet")], skip_failed=True)
-    cycle.settle(tally)                      # each flow is merged by now, so a visited flow is a stored one
-    # One sub-unit per flow attempted; floor = (#sub-units) - 1 per the contract.
-    res = finalize(tally, total, last_obs, source=SOURCE, series_cursors=cursors,
-                   empty_window_floor=cycle.floor(tally, default=max(0, n_all - 1)))
-    if capped:
-        res.new_vintage = None      # flows still owe work; a later pass resumes
+    if all_came:
+        given, still, waiting = {i for i, _e in now}, seen["still"], seen["waiting"]
+        tally.not_listed(SOURCE, [i for i in still if not given & {i, *INDICATORS.get(i, ())}])
+        other = sorted(k for i, ks in still.items() for k in ks
+                       if any((c, e) in now for c in INDICATORS.get(i, ()) for e in (k.split(":")[3], ECONOMIES.get(k.split(":")[3]))))
+        if waiting != _json(os.path.join(out_dir, WAITING)):
+            _write_json(os.path.join(out_dir, WAITING), waiting)
+        note = "; ".join(filter(None, (
+            waiting and f"{len(waiting)} series are on another level (base year or multiplier) at ADB, which gives fewer years: kept as they were, a person decides ({WAITING})",
+            other and f"{len(other)} series fit neither of the two new codes at ADB: kept as they were")))
+        print(f"[adb] {len(changed):,} stored series changed; {sum(map(len, still.values())):,} have no answer and stay as they are; "
+              f"{len(set(now) - seen['held']):,} series of ADB have no row here", flush=True)
+        for name, ks in (("another level, fewer years", sorted(waiting)), ("fits neither of the two new codes", other)):
+            if ks:
+                print(f"[adb] {name} ({len(ks)}): " + ", ".join(ks), flush=True)
+    # every table read and nothing new is a quiet pass, never "all sub-units empty"
+    res = finalize(tally, total, last or since, source=SOURCE, series_cursors=cursors,
+                   empty_window_floor=len(files) + len(TABLES))
+    res.changed_keys = changed
+    if unit_moved:
+        note = "; ".join(filter(None, (f"{unit_moved} series of ADB have another unit, multiplier or base year: renew the public units, then empty {UNIT_CHANGES}", note)))
+    if note:
+        res.error = f"{res.error}; {note}"
+    if changed and res.status == "no_change":            # only the names of the stopped pass: their CSVs are still to be made
+        res.status = "ok"
+    if left:
+        _write_json(os.path.join(out_dir, CHANGED), {})
     return res

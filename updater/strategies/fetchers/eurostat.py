@@ -13,6 +13,13 @@ Per changed flow: incremental SDMX-CSV pull
   .../sdmx/2.1/data/<code>/?format=SDMX-CSV&startPeriod=<last_obs+tail>
 merged into clean_full/eurostat/<CODE>.parquet (series_key, obs_date, value).
 
+OLD YEARS ARE REVISED TOO (2026-12-24). That tail names the newest year only, so a revision of an older year never came:
+in namq_10_gdp 3,990,484 of 8,303,320 stored values were not Eurostat's, in une_rt_m 70,526 of 764,972. So a flow that is
+due is asked in WHOLE when Eurostat's list gives it at most WHOLE_MAX_VALUES values and the pass has not yet asked for
+WHOLE_VALUES_PER_PASS, nor run for WHOLE_MINUTES (in the 14 days to 2026-12-24: 1,357 of the 1,522 flows that moved, 217 M values). The larger ones get
+the tail as before, are named in the log, and are read in whole by the desktop lane. _whole.json says which release of each
+flow this fetcher read in whole; _lane_whole.json is the lane's own record of the same form: one writer for each file.
+
 STABLE series_key — the load-bearing fix:
   The SDMX-CSV columns are DATAFLOW, `LAST UPDATE`, <dims...>, TIME_PERIOD,
   OBS_VALUE, OBS_FLAG, CONF_STATUS. The legacy ingest joined ALL non-time/value
@@ -34,13 +41,16 @@ import gzip
 import io
 import json
 import os
+import re
 import sys
+import time
 
 import pyarrow as pa
+import pyarrow.compute as pc
 
 from ..base import Result
 from ... import blob, config
-from ...errors import DefinitiveError
+from ...errors import DefinitiveError, TransientError
 from . import _giant
 from ._giant import http_get
 
@@ -70,6 +80,15 @@ CRLF_BYTES = bytes([0x0D, 0x0A])
 # The variable is for a desktop campaign only. Not measured: the peak memory of a body over 20,000,000 lines.
 # A flow booked too_big under the lower ceiling is tried again as soon as the ceiling covers its size.
 MAX_FLOW_ROWS = int(os.environ.get("AQUEDUCT_EUROSTAT_MAX_ROWS") or 20_000_000)
+WHOLE_MAX_VALUES = 2_000_000          # a due flow up to this size is asked in whole
+WHOLE_VALUES_PER_PASS = 30_000_000    # 56 M on the largest day of 2026-12-11..24, 15 M on an average one; the rest gets the tail
+WHOLE_SHARE = 0.80                    # an answer with less of the values in the list, or of our rows, is not booked as whole
+WHOLE_FILE, LANE_FILE = "_whole.json", "_lane_whole.json"     # {code: {"vintage", "utc"}} next to the data
+WHOLE_MINUTES = 15                    # no new request for a whole dataset after this time of the pass; the unit has a hard limit of 45 minutes
+WHOLE_TIMEOUT = 180                   # seconds, one try; then the newest year
+_WHOLE: dict = {"left": 0, "until": 0.0, "read": {}, "tail_only": []}       # this pass; reset by _run
+QUEUED_WHOLE = 2                      # so many tickets for a whole dataset, then the newest year is asked
+_TICKETS: dict = {}                                                         # this pass: flow -> tickets for its whole dataset; reset by _run
 CSV_ACCEPT = "text/html,*/*"   # Eurostat ignores Accept; format is in the query
 RATE = 1.0
 TIMEOUT = 600
@@ -361,12 +380,70 @@ def _since_param(since: str | None) -> str:
     return f"&startPeriod={d.year:04d}"  # year granularity is safe across all freqs
 
 
-def _ask(flow_id, params, session):
-    """(body or None, the HTTP status of the answer)."""
+def _is_queued(content) -> bool:
+    """Is this answer a ticket instead of the data? HTTP 200 with a SOAP envelope of about 270 bytes:
+    <queued><id>...</id><status>SUBMITTED</status></queued>."""
+    return bool(content) and content[:64].lstrip().startswith(b"<") and b"<queued>" in content[:2000]
+
+
+def _ask(flow_id, params, session, timeout=None, **kw):
+    """(body or None, the HTTP status of the answer).
+
+    A TICKET IS NOT A BROKEN TABLE. Eurostat can answer that it has queued the request. The same request a little later gives
+    the data (2026-12-24: sts_intv_m, sts_inppnd_q and ei_isin_m, a ticket first, the CSV about 20 s later). The ticket was
+    booked as structural, and the flow then waited up to 16 days. _giant.Queued: run_giant goes on with the other flows
+    and asks this one again at the end of the pass."""
     seen: dict = {}
-    content = http_get(DATA_URL.format(code=flow_id) + params, CSV_ACCEPT, TIMEOUT, rate=RATE, session=session,
-                       seen=seen)
+    content = http_get(DATA_URL.format(code=flow_id) + params, CSV_ACCEPT, timeout or TIMEOUT, rate=RATE, session=session,
+                       seen=seen, **kw)
+    if _is_queued(content):
+        raise _giant.Queued(f"{flow_id}: Eurostat queued the request, no data yet")
     return content, seen.get("status")
+
+
+def _why(content, code) -> str:
+    """One line for the state row: what Eurostat answered instead of a table."""
+    if content is None:
+        return f"HTTP {code}" if code else "no answer body"
+    text = content[:3000].decode("utf-8", "replace")
+    fault = re.search(r"<faultstring>(.*?)</faultstring>", text, re.S)
+    return f"HTTP {code or 200}, no table: " + " ".join((fault.group(1) if fault else text).split())[:140]
+
+
+def _release_of(content) -> "_dt.date | None":
+    """The LAST UPDATE of the first data row (10/12/26 23:00:00). None when it cannot be read."""
+    try:
+        if content[:2] == GZIP_MAGIC:
+            with gzip.GzipFile(fileobj=io.BytesIO(content)) as fh:
+                head = fh.read(20_000)
+        else:
+            head = content[:20_000]
+        rows = csv.reader(io.StringIO(head.decode("utf-8-sig", "replace")))
+        at = next(rows).index("LAST UPDATE")
+        return _dt.datetime.strptime(next(rows)[at][:8], "%d/%m/%y").date()
+    except (StopIteration, ValueError, IndexError, OSError, EOFError):
+        return None
+
+
+def _book_whole(flow_id, meta, table, content) -> None:
+    """The flow counts as read in whole only when the answer has the size and the release that Eurostat's list gives. Otherwise it is
+    merged all the same, named, and left to the desktop lane."""
+    values = meta.get("values") or 0
+    ours = blob.row_count(os.path.join(config.source_dir("eurostat"), meta["filename"])) if meta.get("filename") else 0
+    day, why = _release_of(content), ""
+    try:
+        listed = _dt.datetime.strptime(str(meta.get("vintage"))[:10], "%d.%m.%Y").date()
+    except ValueError:
+        listed = None
+    if table.num_rows < WHOLE_SHARE * max(values, ours):
+        why = f"it has {table.num_rows:,} rows, the list says {values:,} values and our file has {ours:,} rows"
+    elif day and listed and day < listed:
+        why = f"it is the release of {day}, the list says {listed}"
+    if why:
+        print(f"[eurostat] {flow_id}: the whole answer is not booked as whole: {why}", flush=True)
+        _WHOLE["tail_only"].append(flow_id)
+    else:
+        _WHOLE["read"][flow_id] = meta.get("vintage")
 
 
 def fetch_flow(flow_id, meta, since, session):
@@ -375,6 +452,34 @@ def fetch_flow(flow_id, meta, since, session):
     it again until the ceiling, PARSE_VERSION or the publisher's release changes), or
     ({"why": text}, "structural") for a refusal that can be explained."""
     tail = _since_param(since)
+    values = meta.get("values") or 0
+    asked = _TICKETS.get(flow_id, 0)        # its whole dataset is queued since an earlier ask of this pass: the budget has it already
+    now, until = time.monotonic(), _WHOLE["until"]
+    first = not asked and now < until and 0 < values <= min(WHOLE_MAX_VALUES, _WHOLE["left"])
+    if tail and (first or 0 < asked < QUEUED_WHOLE and now < until + 60 * WHOLE_MINUTES):      # a second ask until minute 30
+        if not asked:
+            _WHOLE["left"] -= values
+        content = None
+        try:
+            content = _ask(flow_id, "&compressed=true", session, timeout=WHOLE_TIMEOUT, retries=1)[0]
+            table, status = _table(flow_id, content)
+        except _giant.Queued:
+            _TICKETS[flow_id] = asked + 1
+            if asked + 1 < QUEUED_WHOLE:
+                raise
+            table, status = None, "queued"
+        except TransientError as e:
+            table, status = None, str(e)[-60:]
+        if status == "ok":
+            newest = pc.max(table["obs_date"]).as_py()
+            if newest.year < int(tail.rsplit("=", 1)[1]):
+                # the same refusal as for HTTP 400 below: Eurostat took the newest periods back
+                return {"why": f"Eurostat's whole dataset ends {newest}, our store holds data to {since}"}, "structural"
+            _book_whole(flow_id, meta, table, content)
+            return table, status
+        print(f"[eurostat] {flow_id}: the whole dataset did not come ({status}); asking from the newest year", flush=True)
+    if tail and flow_id not in _WHOLE["tail_only"]:
+        _WHOLE["tail_only"].append(flow_id)
     content, code = _ask(flow_id, tail, session)
     if content is None and code == 400 and tail:
         # NEVER ANSWERED WITH THE WHOLE DATASET. 400 is what Eurostat says when the dataset has no period from
@@ -383,7 +488,7 @@ def fetch_flow(flow_id, meta, since, session):
         return {"why": f"Eurostat refuses the period filter (HTTP 400): its catalogue says the data end "
                        f"{meta.get('end') or 'unknown'}, our store holds data to {since}"}, "structural"
     if content is not None or code != 413 or not tail:
-        return _table(flow_id, content)
+        return _table(flow_id, content, code)
     # 413: THE FILTER IS WHAT EUROSTAT REFUSES, NOT THE DATASET. Its 5,000,000-row limit is judged on the full
     # cube of a FILTERED extraction, and startPeriod does not make that cube smaller. Measured 2026-12-23
     # on ef_mp_soil, ef_lsk_main and ef_mp_mne: with &startPeriod=2020 HTTP 413 "EXTRACTION_TOO_BIG ...
@@ -394,25 +499,29 @@ def fetch_flow(flow_id, meta, since, session):
     # ends 2026-11 for 2, 2026-10 for 22, 2026-09 for 6, 2026-07 for Iceland and 2026-06 for France. A request from the newest
     # stored month would never get the late values, and the flow would read `ok`. A flow that is too big whole
     # stays `too_big`, where the retry note names it, until a computer with a higher ceiling takes it.
-    values = meta.get("values") or 0
     if values > MAX_FLOW_ROWS:              # the catalogue says it cannot fit: no download only to count lines
         print(f"[eurostat] {flow_id}: the period filter was refused (HTTP 413) and the whole dataset holds "
               f"{values:,} values, over the {MAX_FLOW_ROWS:,} ceiling", flush=True)
         return {"rows": values}, "too_big"
     print(f"[eurostat] {flow_id}: the request from {tail.rsplit('=', 1)[1]} was refused (HTTP 413); asking "
           f"for the whole dataset", flush=True)
-    return _table(flow_id, _ask(flow_id, "&compressed=true", session)[0])
+    content, code = _ask(flow_id, "&compressed=true", session)
+    table, status = _table(flow_id, content, code)
+    if status == "ok":
+        _WHOLE["tail_only"].remove(flow_id)
+        _book_whole(flow_id, meta, table, content)
+    return table, status
 
 
-def _table(flow_id, content):
-    """One answer's body as (table, status)."""
+def _table(flow_id, content, code=None):
+    """One answer's body as (table, status), or ({"why": text}, "structural")."""
     if content is None:
         # hard 4xx/404 on the data endpoint for a code the TOC lists = structural
-        return None, "structural"
+        return {"why": _why(content, code)}, "structural"
     head = content[:64].lstrip()
     if head.startswith(b"<"):
         # Eurostat returned an XML error doc instead of CSV -> structural for this flow.
-        return None, "structural"
+        return {"why": _why(content, code)}, "structural"
     try:
         keys, dates, vals = _parse_csv(content)
     except TooBigForRunner as e:
@@ -422,7 +531,7 @@ def _table(flow_id, content):
         return {"rows": e.rows}, "too_big"
     if keys is None:
         # CSV header missing required columns from a non-trivial body
-        return (None, "structural") if len(content) > 200 else (None, "empty")
+        return ({"why": "the CSV header has no column that we need"}, "structural") if len(content) > 200 else (None, "empty")
     if not keys:
         # 200 with a body but no usable rows in the requested tail = quiet flow.
         return None, "empty"
@@ -593,14 +702,84 @@ def update(unit, since) -> Result:
         _grow_marker(before)
 
 
+def _load_whole(name) -> dict:
+    """{code: {"vintage", "utc"}} of _whole.json or _lane_whole.json; {} when the file is not there. A damaged file raises."""
+    raw = blob.read_bytes(os.path.join(config.source_dir("eurostat"), name))
+    got = json.loads(raw.decode("utf-8")) if raw else {}
+    return {k: v for k, v in got.items() if isinstance(v, dict) and v.get("vintage")}
+
+
+def _lane() -> dict:
+    """The lane's record. Not readable: {} - its flows are then read once more, nothing worse."""
+    try:
+        return _load_whole(LANE_FILE)
+    except Exception as e:                       # noqa: BLE001
+        print(f"[eurostat] {LANE_FILE} not read ({type(e).__name__})", flush=True)
+        return {}
+
+
+def _take_lane(catalog: dict) -> dict:
+    """A flow whose present release the lane has read in whole is done: its row in _giant_state.json says so before the
+    pass selects. Never touches a flow whose release at Eurostat is another one than the lane's."""
+    lane = _lane()
+    out_dir = config.source_dir("eurostat")
+    state = _giant.load_state(out_dir) if lane else {}
+    done = [f for f, w in lane.items() if f in catalog and catalog[f]["vintage"] == w["vintage"]
+            and ((state.get(f) or {}).get("status") != "ok" or state[f].get("vintage") != w["vintage"])]
+    for f in done:
+        old = {k: v for k, v in (state.get(f) or {}).items() if k in ("last_obs_date", "obs_count")}
+        state[f] = {**old, "status": "ok", "vintage": lane[f]["vintage"],
+                    **{k: lane[f][k] for k in ("last_obs_date", "obs_count") if lane[f].get(k)}}
+    if done:
+        _giant.save_state(out_dir, state)
+        print(f"[eurostat] read in whole by the desktop lane, not asked again: {len(done)} {sorted(done)[:10]}", flush=True)
+    return catalog
+
+
+def _catalog_for_the_pass() -> dict:
+    """What the lane has read is done; then, once, the failures without a reason (521 on 2026-12-24, the queued ones among
+    them) are asked again."""
+    catalog = _take_lane(fetch_catalog())
+    if catalog:
+        _giant.forget_unexplained(config.source_dir("eurostat"), "eurostat")
+    return catalog
+
+
 def _run(unit) -> Result:
+    _WHOLE.update(left=WHOLE_VALUES_PER_PASS, until=time.monotonic() + WHOLE_MINUTES * 60, read={}, tail_only=[])
+    _TICKETS.clear()
+    try:
+        return _run_flows(unit)
+    finally:
+        _save_whole()
+
+
+def _save_whole() -> None:
+    """After the pass: a flow counts as read in whole only when its state row says that this release was merged. A pass that is
+    killed before this line keeps no record: the lane then reads the flow once more. Never raises; a damaged file is not replaced."""
+    try:
+        out_dir = config.source_dir("eurostat")
+        state, have = _giant.load_state(out_dir), _load_whole(WHOLE_FILE)
+        utc = _dt.datetime.now(_dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        new = {f: {"vintage": v, "utc": utc} for f, v in _WHOLE["read"].items()
+               if (state.get(f) or {}).get("status") == "ok" and state[f].get("vintage") == v}
+        if new:
+            blob.write_bytes_atomic(os.path.join(out_dir, WHOLE_FILE), json.dumps({**have, **new}, sort_keys=True).encode("utf-8"))
+        t = _WHOLE["tail_only"]
+        print(f"[eurostat] read in whole: {len(new)} of {len(_WHOLE['read'])} asked; newest year only, old years wait for the "
+              f"desktop lane: {len(t)} {sorted(t)[:40]}", flush=True)
+    except Exception as e:                       # noqa: BLE001 - a bookkeeping failure, loud
+        print(f"[eurostat] {WHOLE_FILE} not stored ({type(e).__name__}: {str(e)[:120]})", flush=True)
+
+
+def _run_flows(unit) -> Result:
     # report_changed_flows: eurostat is catalogued per FLOW (`eurostat:<code>`, `grouped`),
     # and its flow ids are the lower-case dataset codes the catalogue spells — so the
     # merge-measured changed-flow set maps 1:1 onto derive ids by primary key. Without it
     # every merging tick booked `full_rederive_owed` for the whole source (R882).
     return _giant.run_giant(
         unit, source="eurostat",
-        fetch_catalog=fetch_catalog, fetch_flow=fetch_flow,
+        fetch_catalog=_catalog_for_the_pass, fetch_flow=fetch_flow,
         csv_accept=CSV_ACCEPT, rate=RATE, timeout=TIMEOUT,
         report_changed_flows=True,
         # bounded_merge: a flow's merge must not materialise the flow's whole stored parquet.

@@ -34,7 +34,7 @@ MUTANTS = {
     "5_no_all_failed_partial": (
         'if status == "partial" and _stuck_all_failed(note):', "if False:"),
     "6_note_first_200_chars": (
-        "m = _STUCK_ALL_FAILED.search(note)", "m = _STUCK_ALL_FAILED.search(note[:200])"),
+        "_STUCK_ALL_FAILED.finditer(str(note))", "_STUCK_ALL_FAILED.finditer(str(note)[:200])"),
     "7_no_span_check": (
         "and span_h >= STUCK_MIN_SPAN_HOURS:", "and True:"),
     "8_neutral_breaks": (

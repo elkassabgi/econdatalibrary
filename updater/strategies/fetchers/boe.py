@@ -4,10 +4,9 @@ and banking statistics. OGL-UK-3.0, no key.
 Storage (matches the ingester): ONE parquet per 3-character series-code PREFIX (XUD, IUM, CFM, RPM…),
 ~38 files, each dense with many series. Schema (series_key, obs_date, value); series_key = the BoE code
 (e.g. XUDLUSS). The IADB CSV export returns a wide table for up to ~50 codes at a time and honours a
-server-side Datefrom/Dateto — a REAL date filter — so this is a true date-tail:
+server-side Datefrom/Dateto:
 
-  per prefix file → read its distinct codes + stored max obs_date (sane, guarded vs corrupt far-future),
-  request the codes in batches of 50 over [stored_max - LOOKBACK .. today] only, parse the wide CSV,
+  per prefix file → read its distinct codes, request them in batches in whole (see LOOKBACK_DAYS), parse the wide CSV,
   merge (dedup series_key+obs_date, never-shrink) back into that prefix's parquet.
 
 CI-safe: the code universe is the distinct series_key already in each parquet (read via blob), not the
@@ -45,7 +44,11 @@ DEDUP = ("series_key", "obs_date")
 # 9 and RPMB8ZZOTHE is 11 — so a fixed batch COUNT that works on one prefix silently 404s on
 # another. Batch by character budget instead, with headroom under the observed limit.
 MAX_CODES_CHARS = 1350
-LOOKBACK_DAYS = 120          # re-pull a trailing window to absorb BoE back-revisions
+# EACH CODE IS ASKED IN WHOLE (2026-12-24). A request for the newest 120 days cost the same (4 to 6 s for 60 codes) and never
+# brought a correction of an older month: in 251 codes 4,611 of 109,628 values were not the Bank's, back to 1982.
+# The newest days alone are asked only when the whole does not come; the file then stays owed.
+LOOKBACK_DAYS = 120
+WHOLE_TRIES = 3
 EPOCH = dt.date(1963, 1, 1)  # the IADB epoch; dates before this are rejected
 MON = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
 MONTHS = {m: i for i, m in enumerate(MON, 1)}
@@ -97,8 +100,9 @@ def _split_csv(line):
     return out
 
 
-def _parse_csv(text):
-    """Parse the IADB wide CSV → list[(code, obs_date, value)]. Raises ValueError on a bad header."""
+def _parse_csv(text, unread=None):
+    """Parse the IADB wide CSV → list[(code, obs_date, value)]. Raises ValueError on a bad header.
+    `unread` (a list) gets each date that has a value and that we cannot read."""
     lines = text.splitlines()
     n = len(lines)
     if not lines or not lines[0].startswith("SERIES"):
@@ -120,6 +124,8 @@ def _parse_csv(text):
         cells = _split_csv(row)
         od = _parse_date(cells[0])
         if od is None:
+            if unread is not None and any(_parse_value(c) is not None for c in cells[1:]):
+                unread.append(cells[0])
             continue
         for j, code in enumerate(cols, start=1):
             if j >= len(cells):
@@ -198,20 +204,23 @@ MAX_WORKERS = 5   # BoE tolerates ~6 concurrent (the ingester's proven level); s
 PREFIX_WAVE = int(os.environ.get("BOE_PREFIX_WAVE", "6"))
 
 
-def _fetch_batch_task(batch, datefrom, dateto):
-    """Thread task: fetch+parse ONE code-batch over the window. Own session (requests.Session
-    is not safe to share across threads). Returns ('added', obs) | ('empty', []) | ('transient', [])."""
+def _fetch_batch_task(batch, newest_from, dateto):
+    """Thread task: fetch+parse ONE code-batch, in whole; if that does not come, from `newest_from` on. Own session
+    (requests.Session is not safe to share across threads).
+    Returns ('added', obs) | ('empty', []) | ('newest', obs of the newest days only) | ('transient', []) |
+    ('a date that we cannot read: ...', the other obs)."""
     sess = requests.Session()
     sess.headers.update(UA)
-    try:
-        text = _fetch_csv(sess, batch, datefrom, dateto)
-    except TransientError:
-        return "transient", []
-    try:
-        obs = _parse_csv(text)
-    except ValueError:
-        return "transient", []          # a malformed body is a transport hiccup, not real no-data
-    return ("added", obs) if obs else ("empty", [])
+    for outcome, datefrom, tries in (("added", _fmt(EPOCH), WHOLE_TRIES), ("newest", newest_from, 5)):
+        unread = []
+        try:
+            obs = _parse_csv(_fetch_csv(sess, batch, datefrom, dateto, tries=tries), unread)
+        except (TransientError, ValueError):       # ValueError: a malformed body is a transport hiccup, not real no-data
+            continue
+        if unread:
+            return f"{len(unread)} date(s) that we cannot read, e.g. {unread[0][:30]}", obs
+        return (outcome, obs) if obs or outcome == "newest" else ("empty", [])
+    return "transient", []
 
 
 def update(unit, since) -> Result:
@@ -219,7 +228,8 @@ def update(unit, since) -> Result:
     prefixes = blob.list_parquets(out_dir)
     tally = Tally()
     dateto = _fmt(dt.date.today())
-    grand_total = 0
+    grand_total = added = 0
+    changed: dict = {}                 # the series that really moved: the CSV step makes these, not all that were read
     grand_max: dt.date | None = None
     cursors: dict[str, str] = {}
 
@@ -238,12 +248,13 @@ def update(unit, since) -> Result:
     # its own and a wave that never starts costs nothing but a deferral.
     budget_min = float(os.environ.get("BOE_BUDGET_MIN", "35"))
     dl = Deadline(minutes=budget_min)
-    # The passes share one cycle: a pass that the budget stopped was booked ok, and the rest waited a month.
+    # A pass that the budget stopped read `ok` and the rest waited a month. The passes now share one cycle.
     cycle = RotationCycle(out_dir, prefixes, sweep_days=SWEEP_DAYS)
-    grand_total += sum(blob.row_count(os.path.join(out_dir, pf)) for pf in prefixes if cycle.done(pf))
-    ordered = [pf for pf in rotate_after(list(prefixes), load_rotation(out_dir)) if not cycle.done(pf)]
+    ordered = [p for p in rotate_after(list(prefixes), load_rotation(out_dir)) if not cycle.done(p)]
+    not_asked = [p for p in prefixes if p not in ordered]
+    faults: dict[str, int] = {}
     stopped_early = False
-    asked = 0
+    asked = came = 0
     last_pf = ""
     done_pf = 0
     today = dt.date.today()
@@ -260,7 +271,6 @@ def update(unit, since) -> Result:
 
         # Build this wave's tasks (cheap serial reads); the CSV fetches are the parallel part.
         prefix_obs: dict[str, list] = {}
-        failed: set[str] = set()          # a prefix with a batch that was not read stays owed
         tasks = []                        # (prefix, batch_codes, datefrom)
         for pf in wave:
             path = os.path.join(out_dir, pf)
@@ -271,7 +281,7 @@ def update(unit, since) -> Result:
                 cycle.visit(pf)
                 continue
             start = max(EPOCH, (smax - dt.timedelta(days=LOOKBACK_DAYS)) if smax else EPOCH)
-            prefix_obs[pf] = []
+            prefix_obs[pf], faults[pf] = [], 0
             for batch in _chunk_by_len(codes):
                 tasks.append((pf, batch, _fmt(start)))
 
@@ -283,11 +293,17 @@ def update(unit, since) -> Result:
                 for fut in as_completed(futs):
                     pf = futs[fut]
                     outcome, obs = fut.result()
+                    came += len(obs)
                     if outcome == "transient":
-                        tally.transient_unit(pf)
-                        failed.add(pf)
+                        faults[pf] += 1
+                        tally.transient_unit(f"{pf}: a request did not come")
                     elif outcome == "empty":
                         tally.empty_unit()
+                    elif outcome != "added":
+                        faults[pf] += 1
+                        prefix_obs[pf].extend(obs)
+                        tally.transient_unit(f"{pf}: " + ("only the newest days of a request came" if outcome == "newest"
+                                                          else outcome))
                     else:
                         tally.added_unit(len(obs))
                         prefix_obs[pf].extend(obs)
@@ -299,7 +315,7 @@ def update(unit, since) -> Result:
             path = os.path.join(out_dir, pf)
             if not obs:
                 grand_total += blob.row_count(path)
-                cycle.visit(pf, failed=pf in failed)
+                cycle.visit(pf, failed=faults[pf] > 0)
                 continue
             cycle.begin(pf)               # a merge that raises counts as a failed attempt
             keys = [o[0] for o in obs]
@@ -310,15 +326,19 @@ def update(unit, since) -> Result:
                 "obs_date": pa.array(dates, pa.date32()),
                 "value": pa.array(vals, pa.float64()),
             })
-            n, md = merge.merge_and_write(path, tbl, mode="merge", dedup_keys=DEDUP)
+            before = blob.row_count(path)
+            n, md, moved = merge.merge_and_write(path, tbl, mode="merge", dedup_keys=DEDUP, report_changed_keys=True,
+                                                 changed_keys_cap=max(1, tbl.num_rows))
+            changed.update(moved)
             grand_total += n
+            added += max(0, n - before)
             for k, d in zip(keys, dates):
                 iso = d.isoformat()
                 if k not in cursors or iso > cursors[k]:
                     cursors[k] = iso
                 if isinstance(d, dt.date) and d <= today and (grand_max is None or d > grand_max):
                     grand_max = d
-            cycle.visit(pf, failed=pf in failed)
+            cycle.visit(pf, failed=faults[pf] > 0)      # after the merge of its rows
 
         done_pf += len(wave)
         last_pf = wave[-1]
@@ -327,21 +347,25 @@ def update(unit, since) -> Result:
     # only what this tick walked would report the source as having shrunk to a fraction of
     # its size, and merge's never-shrink guard exists precisely because that reads as data
     # loss.
-    for pf in ordered[done_pf:]:
+    for pf in ordered[done_pf:] + not_asked:
         grand_total += blob.row_count(os.path.join(out_dir, pf))
+    tally.added = added                             # the answers hold whole series: count what is new in the store
+    tally.revised = 1 if changed and not added else 0       # else the pass reads no_change and no CSV is made
+    if stopped_early:
+        cycle.defer_unvisited(tally, skip_failed=True)
+    cycle.close_if_complete(tally)
 
     if last_pf:
         save_rotation(out_dir, last_pf)
 
-    if asked and not tally.added and not tally.transient:      # each window reaches back over stored days
+    if asked and not came and not tally.transient:             # each batch asks stored days again
         tally.answered_empty(f"all {asked} code batches", grand_total)
 
     last_obs = grand_max.isoformat() if grand_max else (since or None)
     # The floor must be measured against the prefixes this tick actually ATTEMPTED; against
     # the full list a bounded pass would look like a wholesale outage every time.
-    floor = (done_pf + 1) if stopped_early else (len(prefixes) + 1)
-    if stopped_early:
-        cycle.defer_unvisited(tally, skip_failed=True)
-    cycle.close_if_complete(tally)
-    return finalize(tally, grand_total, last_obs, source=SOURCE, series_cursors=cursors,
-                    empty_window_floor=cycle.floor(tally, default=max(floor, 1)))
+    floor = tally.attempted + 1 if stopped_early else len(prefixes) + 1
+    res = finalize(tally, grand_total, last_obs, source=SOURCE, series_cursors=cursors,
+                   empty_window_floor=cycle.floor(tally, default=max(floor, 1)))
+    res.changed_keys = changed
+    return res

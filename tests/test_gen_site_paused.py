@@ -106,6 +106,16 @@ def test_a_paused_source_says_paused_with_its_escaped_reason_and_the_board(G, st
     assert "<strong>paused</strong>" in wired["Automated refresh"], "paused wins over wired"
 
 
+def test_a_paused_source_says_up_to_which_date_its_data_goes(G, state):
+    def row(sid, end):
+        return dict(G.refresh_rows(sid, "weekly", wiring=UNWIRED, meta=META, state=state, end=end))["Automated refresh"]
+    assert row("paused_src", "2020-06-30") == ("<strong>paused</strong> &mdash; " + REASON +
+                                               ". The data here goes up to 2020-06-30." + BOARD)
+    assert ". The data here goes up to 2999-12-31, forward-dated values included." in row("paused_src", "2999-12-31")
+    assert "goes up to" not in row("paused_src", None)
+    assert "goes up to" not in row("any_ran", "2020-06-30"), "control: only a paused source"
+
+
 def test_a_local_source_whose_last_full_run_predates_later_partial_runs(G, state):
     """bls: the date is the last FULLY COMPLETED run, never 'the last update' (partials merged rows after it)."""
     r = _r(G, "loc_partial_after", state)
@@ -246,5 +256,5 @@ def test_the_page_renders_through_refresh_rows(G):
     src = open(GEN, encoding="utf-8").read()
     body = src[src.index("def render_dataset_page("):]
     body = body[:body.index("\ndef ")]
-    assert "acc_rows.extend(refresh_rows(rec[\"id\"], rec[\"cadence\"]))" in body
+    assert "acc_rows.extend(refresh_rows(rec[\"id\"], rec[\"cadence\"], end=None if nys else rec[\"cov_end\"]))" in body
     assert "not yet wired" not in body and "not yet updated on a schedule" not in body, "the wording lives in refresh_rows only"

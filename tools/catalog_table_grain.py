@@ -207,6 +207,7 @@ def main(argv=None) -> int:
     ap.add_argument("--apply", action="store_true")
     ap.add_argument("--dates-from", help="only refresh the dates of the tables in this file; no table is added")
     ap.add_argument("--exclude-from", help="a file with one table id per line that is not listed, although a file is served")
+    ap.add_argument("--titles-folder", help="the crawler's folder of the ONE source, if it is not the store's (its _titles.json is read)")
     a = ap.parse_args(argv)
 
     con = catalog_path.connect(write=True, timeout=180)
@@ -229,7 +230,7 @@ def main(argv=None) -> int:
             print(f"  {src}: licence {lic!r} has NO row in the license table — record its "
                   f"terms before cataloguing. Refusing.")
             return 2
-        titles = titles_of(src)
+        titles = titles_of(src, a.titles_folder)
         if title_file and not titles:
             print(f"  {src}: title map {title_file} missing — ids will be their own titles.")
 

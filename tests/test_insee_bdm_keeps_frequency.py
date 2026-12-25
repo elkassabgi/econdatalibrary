@@ -146,7 +146,7 @@ def flow_file(store, name="FLOW"):
 
 def test_an_update_keeps_the_frequency_and_the_same_four_columns(store, monkeypatch):
     flow_file(store)
-    monkeypatch.setattr(F, "_get_xml", lambda sess, url: message(
+    monkeypatch.setattr(F, "_get_xml", lambda sess, url, *_: message(
         ("1", "M", {"2024-01": "1", "2024-02": "2"}), ("2", "B", {"2024-B1": "7"}), ("3", "S", {"2024-S2": "8"})))
     F.update(None, None)
     assert kept(store) == {"1": "M", "2": "B", "3": "S"}
@@ -158,7 +158,7 @@ def test_an_update_keeps_the_frequency_and_the_same_four_columns(store, monkeypa
 def test_an_update_names_a_series_with_two_letters(store, monkeypatch, capsys):
     flow_file(store, "F1")
     flow_file(store, "F2")
-    monkeypatch.setattr(F, "_get_xml", lambda sess, url: message(
+    monkeypatch.setattr(F, "_get_xml", lambda sess, url, *_: message(
         ("1", "M" if "F1" in url else "A", {"2024-01": "1"}), ("2", "T", {"2024-Q1": "7"})))
     F.update(None, None)
     assert kept(store) == {"1": "A/M", "2": "T"}
@@ -168,7 +168,7 @@ def test_an_update_names_a_series_with_two_letters(store, monkeypatch, capsys):
 def test_an_update_is_not_broken_by_a_bad_list(store, monkeypatch, capsys):
     flow_file(store)
     (store / F.FREQUENCIES).write_text("{", encoding="utf-8")
-    monkeypatch.setattr(F, "_get_xml", lambda sess, url: message(("1", "M", {"2024-01": "1", "2024-02": "2"})))
+    monkeypatch.setattr(F, "_get_xml", lambda sess, url, *_: message(("1", "M", {"2024-01": "1", "2024-02": "2"})))
     F.update(None, None)
     assert pq.read_table(store / "FLOW.parquet").num_rows == 2
     assert "NOT kept this run" in capsys.readouterr().out
@@ -177,7 +177,7 @@ def test_an_update_is_not_broken_by_a_bad_list(store, monkeypatch, capsys):
 def answers(monkeypatch, by_flow, seen=None):
     asked = []
 
-    def get(sess, url):
+    def get(sess, url, *_):
         asked.append(url)
         if seen is not None:
             seen.append("asked")

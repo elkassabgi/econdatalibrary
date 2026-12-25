@@ -1056,13 +1056,20 @@ def sweep_temporary_files() -> int:
 # ──────────────────────────────── checkpoint I/O ───────────────────────────
 
 def _load_json(path: str, default):
-    if os.path.exists(path):
-        try:
-            with open(path, "r", encoding="utf-8") as fh:
-                return json.load(fh)
-        except Exception as e:
-            log(f"  WARN could not read {os.path.basename(path)}: {e}")
-    return default
+    """The checkpoint file, or `default` when there is none. A file that is there and cannot be read, or holds another
+    type than `default`, STOPS the run (exit 1) and stays as it is: _save_json would replace it, and the marks with it."""
+    if not os.path.exists(path):
+        return default
+    try:
+        with open(path, "r", encoding="utf-8") as fh:
+            got = json.load(fh)
+        if not isinstance(got, type(default)):
+            raise ValueError(f"a {type(got).__name__}, not a {type(default).__name__}")
+        return got
+    except Exception as e:                       # noqa: BLE001
+        log(f"FATAL: {path} cannot be read ({type(e).__name__}) - no request is sent and the file stays as it is "
+            f"until a person repairs it (without the file its marks are lost)")
+        raise SystemExit(1) from e
 
 
 def _save_json(path: str, obj):
@@ -1348,6 +1355,9 @@ def _main():
     # V9 receipt (review B condition 1): every launch that can send prints the pacer's state line once, before any
     # request, as the fetcher's update() does. A guard_istat_sliced_*.log that carries it was written by new code.
     print(_pacer.describe(), flush=True)
+
+    for path, empty in ((DONE_PATH, []), (UNREC_PATH, {})):
+        _load_json(path, empty)      # a damaged checkpoint stops here, before the first request; the lists are read below
 
     _RESIDENT = not (only_ids or list_only)
     every = list(HOSTS)

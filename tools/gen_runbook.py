@@ -724,7 +724,7 @@ def main():
         "carries that source's real state, its adapter contract, its fetcher's own docstring "
         "(which records every defect previously found there), and the ledger entries about it.",
         "",
-        "Before anything else, two facts that mislead people repeatedly:",
+        "Before anything else, three facts that mislead people repeatedly:",
         "",
         "- A `partial` never sets `last_success_utc` (**R231**), so a source reading "
         "\"last SUCCESS: NEVER\" may be perfectly healthy and failing one sub-unit.",
@@ -732,6 +732,8 @@ def main():
         "`finalize` — measured 2026-09-03, 3 of ~123 call sites pass a real added count "
         "(**R326**, mechanism corrected). A healthy source can appear to lose 168M rows. "
         "Count the store instead.",
+        "- A name with `stored rows kept`, `ANSWER REFUSED` or `NAME REFUSED` in the daily mail: "
+        "who looks and what then stands in [NAMED_TABLES.md](../maintenance/NAMED_TABLES.md).",
         "",
         "| source | live | served | catalogued | status | last success |",
         "|---|---|---|---|---|---|",

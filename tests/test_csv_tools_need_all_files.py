@@ -20,8 +20,11 @@ NO_CHECK = {
                                      "shard file(s) absent"),
     "tools/flowgrain_insee_melodi.py": ("it lists and reads the parquets in the published store", "reader = _blob.store_reader()"),
     "tools/flowgrain_ons_uk.py": ("it lists and reads the parquets in the published store", "reader = _blob.store_reader()"),
+    "tools/idb_total_population.py": ("it reads its one store file from R2, and that file must give the served CSVs byte for byte",
+                                      'remade = derive(os.path.join(out, "root_old"), old_bytes, rec["series"])'),
+    "tools/repair_cnb_history.py": ("it reads the one store file of the source from R2, and refuses when a served CSV is not what a known file gives",
+                                    "if not any(text == csv_text(rows, series_of(key), last) for rows in known):"),
     "tools/refresh_sec_edgar.py": ("it asks the publisher", "https://data.sec.gov/api/xbrl/companyfacts/CIK"),
-    "tools/rebuild_cso_retired_from_csv.py": ("it reads CSVs and writes a parquet", 'key = f"clean_full/cso/{OUT_NAME}"'),
     "tools/catalog_table_grain.py": ("it only lists the CSVs and writes the catalogue", "blob.csv_store().list_keys(pre)"),
     "tools/publish_local_crawl.py": ("one CSV is one local file, which it publishes too, and the CSV is compared with that file first",
                                      'if not compare(con, snap, new_csv, new_csv=True)["same"]:'),
@@ -83,6 +86,7 @@ GIVES_NO_FILE_TO_A_CSV = {
     ("tools/derive_csv_bulk.py",
      "if os.path.isdir(cand) and any((f.endswith('.parquet') for _dp, _dn, fs in os.walk(cand) for f in fs)):"):
         "which of the two roots has the source",
+    ("tools/publish_bea_regional.py", "if os.path.exists(a.out) and os.listdir(a.out):"): "prepare asks if its output folder is empty",
 }
 
 

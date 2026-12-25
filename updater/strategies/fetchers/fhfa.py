@@ -82,6 +82,7 @@ from ... import blob, config
 from ...errors import TransientError
 from ..base import Result
 from ._common import CURSOR_CAP, Tally, finalize, merge_cursors
+from ._state_file import load_state
 from ._vintage import http_vintage
 from jobs import ingest_fhfa as ig     # RAW_FILES + the production downloader and builder
 
@@ -271,13 +272,10 @@ def current_vintage(unit):
 
 
 def _load(out_dir) -> dict:
-    raw = blob.read_bytes(os.path.join(out_dir, SIDECAR))
-    if not raw:
-        return {}
-    try:
-        return json.loads(raw.decode("utf-8"))
-    except (ValueError, UnicodeDecodeError):
-        return {}
+    return load_state(out_dir, SIDECAR, SOURCE,
+                      'do not delete this file and do not write {}: the last rebuild then counts as confirmed, and CSVs '
+                      'that it still owes are lost; write {"build_id": "unknown"}: then all is built again and the CSVs '
+                      'are booked')
 
 
 def _older_than(iso, days) -> bool:
@@ -293,13 +291,13 @@ def update(unit, since) -> Result:
     out_dir = config.source_dir(SOURCE)
     os.makedirs(out_dir, exist_ok=True)
 
+    sidecar = _load(out_dir)
     sess = requests.Session()
     sess.headers.update({"User-Agent": ig.UA})
     vals = _validators(sess)
     token = hashlib.sha256(
         ";".join(f"{k}={v}" for k, v in sorted(vals.items())).encode()).hexdigest()[:16]
 
-    sidecar = _load(out_dir)
     tally = Tally()
     stale = _older_than(sidecar.get("built"), MAX_AGE_DAYS)
     have = bool(blob.list_parquets(out_dir))

@@ -15,11 +15,14 @@
 // ---------------------------------------------------------------------------
 
 import type { CountRow, Env, SourceRow, LicenseRow, SeriesRow, SeriesIdRow } from "./types.ts";
+import { replacedBy } from "./replacedIds.ts";
 import { noValuesDetail } from "./noValues.ts";
+import { fileUrl, hasYearFiles, readList } from "./yearFiles.ts";
 import { SELECT_SOURCE, SELECT_LICENSE, SELECT_SERIES, searchIdPrefixCountSql, seriesIdsForSourceSql } from "./sql.ts";
 import { json, badRequest, licenseBlock, supportedSources, sourceOf, dbFor, dbForSeries } from "./util.ts";
 import { NON_REDISTRIBUTABLE, isSeriesCarvedOut } from "./denylist.ts";
 import { type Withheld, LIST_UNREADABLE_DETAIL, forSource, isSourceClosed, isWithheld, withheldReason } from "./withheld.ts";
+import { bundleWarning } from "./sourceNotices.ts";
 
 const PROFILE = "tabular-data-package";
 const SCHEMA_VERSION = "1.0";
@@ -50,10 +53,13 @@ interface ProvenanceBlock {
   terms_url: string | null;
   license: ReturnType<typeof licenseBlock>;
   citation: string;
+  data_warning?: string;
+  series_warnings?: { series: number; warning: string; series_ids: string[] }[];
+  series_notes?: { series_id: string; mark: string }[];
 }
 
 async function provenance(
-  source: string, snapshot: string, env: Env,
+  source: string, ids: string[], snapshot: string, env: Env,
 ): Promise<ProvenanceBlock> {
   const src = await env.CATALOG.prepare(SELECT_SOURCE).bind(source).first<SourceRow>();
   const licId = src?.license_id ?? null;
@@ -72,6 +78,7 @@ async function provenance(
     terms_url: src?.terms_url ?? null,
     license: licenseBlock(lic),
     citation,
+    ...bundleWarning(source, ids),
   };
 }
 
@@ -80,6 +87,7 @@ export async function handleBundle(url: URL, env: Env, withheld: Withheld): Prom
   const source = url.searchParams.get("source");
   let ids = collectIds(url);
   let listed = false;   // the ids were just read from the catalogue: no second read of each one
+  const byYear = new Set<string>();   // of these ids: the tables that are given in files by year
 
   if (ids.length === 0 && source) {
     if (NON_REDISTRIBUTABLE.has(source)) {
@@ -111,6 +119,7 @@ export async function handleBundle(url: URL, env: Env, withheld: Withheld): Prom
     const res = await dbFor(env, source).prepare(seriesIdsForSourceSql(source, forSource(withheld, source)))
       .bind(source).all<SeriesIdRow>();
     ids = (res.results ?? []).map((r) => r.series_id);
+    for (const r of res.results ?? []) if (r.by_year) byYear.add(r.series_id);
     listed = true;
     if (ids.length === 0) return badRequest(`no catalog series found for source '${source}'`);
   }
@@ -121,6 +130,7 @@ export async function handleBundle(url: URL, env: Env, withheld: Withheld): Prom
   const supported = supportedSources(env);
   const unresolved: Array<{ id: string; reason: string }> = [];
   const bySource = new Map<string, string[]>();
+  const files = new Map<string, string[]>();   // a table in years: the addresses of its files (src/yearFiles.ts)
 
   // Validate each id the caller named against the catalog (one D1 read per id; bounded by the
   // client's request size). Group resolvable ids by source for one resource each.
@@ -150,7 +160,8 @@ export async function handleBundle(url: URL, env: Env, withheld: Withheld): Prom
     // FIRST -> not_found for an unknown id; THEN resolver support -> not_migrated.
     const known = listed || await dbForSeries(env, id).prepare(SELECT_SERIES).bind(id).first<SeriesRow>();
     if (!known) {
-      unresolved.push({ id, reason: "not_found: unknown series id" });
+      const r = await replacedBy(id, env);
+      unresolved.push({ id, reason: r ? `id_replaced: ${r.detail} (HTTP 410 on direct fetch)` : "not_found: unknown series id" });
       continue;
     }
     if (!supported.has(src)) {
@@ -163,6 +174,14 @@ export async function handleBundle(url: URL, env: Env, withheld: Withheld): Prom
     if (noValues !== null) {
       unresolved.push({ id, reason: `no_published_values: ${noValues} (HTTP 404 on direct fetch)` });
       continue;
+    }
+    if (byYear.has(id) || (known !== true && hasYearFiles(known))) {
+      const l = await readList(id, env);
+      if (l === null) {
+        unresolved.push({ id, reason: "data_unavailable: this table is given in files by year, and their list can not be read now" });
+        continue;
+      }
+      files.set(id, l.files.map((f) => fileUrl(id, f)));
     }
     const list = bySource.get(src) ?? [];
     list.push(id);
@@ -181,6 +200,7 @@ export async function handleBundle(url: URL, env: Env, withheld: Withheld): Prom
     mediatype: string;
     path: string[];
     "econdl:series_ids": string[];
+    "econdl:files_by_year"?: Record<string, string[]>;
     "econdl:provenance": ProvenanceBlock;
   }> = [];
   for (const [src, memberIds] of [...bySource.entries()].sort()) {
@@ -191,9 +211,11 @@ export async function handleBundle(url: URL, env: Env, withheld: Withheld): Prom
       format: "csv",
       mediatype: "text/csv",
       // The client fetches each of these to build data/<source>.csv locally.
-      path: memberIds.map((id) => `/v1/series/${encodeURIComponent(id)}.csv`),
+      path: memberIds.flatMap((id) => files.get(id) ?? [`/v1/series/${encodeURIComponent(id)}.csv`]),
       "econdl:series_ids": memberIds,
-      "econdl:provenance": await provenance(src, snapshot, env),
+      // Only when a table of this source is given in files by year: which files are its own.
+      ...(memberIds.some((id) => files.has(id)) ? { "econdl:files_by_year": Object.fromEntries(memberIds.filter((id) => files.has(id)).map((id) => [id, files.get(id)!])) } : {}),
+      "econdl:provenance": await provenance(src, memberIds, snapshot, env),
       // bytes/hash are unknown at manifest time (the Worker never reads the rows);
       // omitted here, never faked. The client records sha256 as it fetches.
     });

@@ -1914,6 +1914,7 @@ STATCAN_REGION_WRITERS = {
                                               "pre-T0 plain F: copy; never statcan's store (pinned by tests/"
                                               "test_reconcile_catalogue.py::test_t19_reconcile_is_elsewhere_in_the_"
                                               "statcan_inventory)"),
+    "tools/bls_count.py": ("elsewhere", "reads bls's store; writes only its two count files under --out"),
     "tools/selfhost/swap.py": ("elsewhere", "names the lane in a comment and reads the removal log of licence_targets; "
                                "writes only its --work folder, the router's state file, its own waiting marker "
                                "(<lock>.want) and the --count-rows file; the catalogue is opened read-only"),

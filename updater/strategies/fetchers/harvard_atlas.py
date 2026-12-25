@@ -285,8 +285,9 @@ def _parse(kind, prefix, label, data: bytes):
     if kind == "hs12cp":
         ctry_i = _col_idx(headers, ["country_id", "country", "iso3"])
         product_i = _col_idx(headers, ["hs_product_code", "product_id", "hs"])
+        # product_hs12_code is the HS code of the row's product, not a measure: as a "series" it was the same code in every year.
         skip = {"year", "country_id", "country", "iso3", "country_name",
-                "hs_product_code", "product_id", "hs", "hs_product_name", ""}
+                "hs_product_code", "product_hs12_code", "product_id", "hs", "hs_product_name", ""}
         num_idx = [(h.strip(), i) for i, h in enumerate(headers)
                    if h.lower().strip() not in skip and i not in [year_i, ctry_i, product_i]]
         keys, dates, vals = [], [], []
@@ -388,15 +389,15 @@ def update(unit, since):
             "value": pa.array(vals, pa.float64()),
         })
         try:
-            n, md = merge.merge_and_write(path, tbl, mode="merge", dedup_keys=DEDUP,
+            n, md = merge.merge_and_write(path, tbl, mode="merge", whole=True, dedup_keys=DEDUP,
                                           min_ratio=min_ratio)
-        except DefinitiveError:
+        except DefinitiveError as e:
             # A never-shrink / column-drop refusal on ONE file: the existing data is
             # kept untouched (merge publishes nothing). Surface as structural so the
             # whole-source status is honest; do not abort the other sub-units.
             tally.structural_unit(
                 f"{basename}: merge refused over {before:,} stored rows (min_ratio "
-                f"{min_ratio})")
+                f"{min_ratio}): {str(e)[:200]}")
             total_rows += before
             continue
         total_rows += n
