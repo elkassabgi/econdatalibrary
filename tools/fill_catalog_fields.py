@@ -7,7 +7,7 @@ names that value (column `old`): "mtCO2" by "MtCO2e", say.
   python tools/fill_catalog_fields.py --source adb --values units.tsv              # the plan; writes nothing
   python tools/fill_catalog_fields.py --rule noaa                                  # the plan of a built-in rule
   ... --plan-sha256 SHA --receipt R.tsv.gz --apply                                  # local catalogue
-  python tools/fill_catalog_fields.py --undo R.tsv.gz [--apply]                    # empty again what R filled
+  python tools/fill_catalog_fields.py --undo R.tsv.gz [--apply]                    # the old cells of R again
   python tools/fill_catalog_fields.py --d1 probe|apply|verify --of R.tsv.gz --plan-sha256 SHA [--receipt D.tsv]
   python tools/fill_catalog_fields.py --d1 undo --of D.tsv
 
@@ -32,7 +32,9 @@ D1, before T0 only: --d1 sends what the local receipt says, so D1 gets the revie
 one Windows command line (no --file import, which blocks the database): a SELECT of the block by primary key, the cells that
 will change into the receipt D.tsv on disk, the UPDATEs, and the same SELECT again. It stops at a cell that has another
 value, at too many rows read and at a block that does not read back. A second start (with a new D.tsv; undo then takes each) is safe. probe reads one block, verify
-reads all. One filled cell is one row written. After T0 the site reads the local catalogue.
+reads all. The receipt also names cells that a stopped local run did not write, so --d1 apply first reads the local catalogue
+and sends nothing before each cell of the receipt stands there. A run that died while it wrote D.tsv leaves a last line without a line end; the UPDATEs of that block
+were not sent yet, so --d1 undo leaves that line out and says so. One filled cell is one row written. After T0 the site reads the local catalogue.
 """
 from __future__ import annotations
 
@@ -154,11 +156,14 @@ def _write_receipt(path: str, fill: list) -> None:
     os.replace(tmp, path)
 
 
-def read_receipt(path: str) -> list:
+def read_receipt(path: str, torn_end: bool = False) -> list:
+    """torn_end: a last line without a line end is left out (D.tsv of a run that died before it sent that block)."""
     with (gzip.open if path.endswith(".gz") else open)(path, "rt", encoding="utf-8", newline="") as fh:
         head, *rows = fh.read().split("\n")
-    if head != HEAD or rows.pop() != "":
+    if head != HEAD or (rows[-1:] != [""] and not (rows and torn_end)):
         raise Refused(f"{path} is not a whole receipt")
+    if rows.pop():
+        print(f"{path}: the last line has no line end and is left out; its block was not sent")
     out = []
     for r in rows:
         sid, field, old, new = r.split("\t")
@@ -200,8 +205,9 @@ def change_in_batches(con, rows: list) -> None:
     print(f"written and read back: {len(rows):,}; longest transaction {longest:.1f} s")
 
 
-def still_filled(con, receipt: list) -> list:
-    """The cells of a receipt that hold its value now. One with a third value is refused: somebody changed it later."""
+def still_filled(con, receipt: list) -> tuple[list, int]:
+    """The cells of a receipt that hold its value now, turned round, and how many hold the old one. One with a third value is
+    refused: somebody changed it later."""
     out, back = [], 0
     for k in range(0, len(receipt), 500):        # 500 at a time: one lock for each SELECT, not one for each cell
         part = receipt[k:k + 500]
@@ -215,8 +221,7 @@ def still_filled(con, receipt: list) -> list:
                 back += 1
             else:
                 raise Refused(f"{sid}: {field} is {now!r}, not {new!r}: changed after the receipt")
-    print(f"cells to empty again: {len(out):,}; already as before: {back:,}")
-    return out
+    return out, back
 
 
 def _blank(v) -> bool:
@@ -322,11 +327,20 @@ def main_d1(a, ap) -> int:
     try:
         if d1_remote.is_cut_over():
             raise Refused("after T0 D1 is frozen: the site reads the local catalogue")
-        rows = read_receipt(a.of)
+        rows = read_receipt(a.of, torn_end=a.d1 == "undo")
         if a.d1 == "undo":
             rows = [(sid, f, new, old) for sid, f, old, new in rows]
         elif a.plan_sha256 != plan_sha256([(*x, None) for x in rows]):
             raise Refused(f"{a.of} is another plan than {a.plan_sha256}")
+        if a.d1 == "apply":
+            con = catalog_path.connect_path(a.db or catalog_path.catalog_path(), write=False, timeout=180.0)
+            try:
+                left = still_filled(con, rows)[1]
+            finally:
+                con.close()
+            if left:
+                raise Refused(f"the local fill is not complete: {left:,} of {len(rows):,} cells are still as before")
+            print(f"local catalogue: all {len(rows):,} cells are filled")
         print(f"{len(rows):,} cells, {len(d1_blocks(rows)):,} blocks")
         d1_run(d1_remote.run_json, rows, "apply" if a.d1 == "undo" else a.d1, a.receipt)
         return 0
@@ -358,8 +372,8 @@ def main(argv=None) -> int:
         ap.error("--apply needs --receipt and --plan-sha256")
     if a.receipt and os.path.exists(a.receipt):
         ap.error(f"{a.receipt} exists")
-    if bool(a.d1) != bool(a.of) or (a.d1 and (a.apply or a.db)):
-        ap.error("--d1 and --of go together, without --apply and --db")
+    if bool(a.d1) != bool(a.of) or (a.d1 and (a.apply or (a.db and a.d1 != "apply"))):
+        ap.error("--d1 and --of go together, without --apply; --db only with --d1 apply")
     if a.d1:
         return main_d1(a, ap)
     con = catalog_path.connect_path(a.db or catalog_path.catalog_path(), write=a.apply, timeout=180.0)
@@ -367,7 +381,8 @@ def main(argv=None) -> int:
     con.execute("PRAGMA cache_size=-500000")     # KB: a batch stays in memory, so readers are not stopped before the commit
     try:
         if a.undo:
-            rows = still_filled(con, read_receipt(a.undo))
+            rows, back = still_filled(con, read_receipt(a.undo))
+            print(f"cells to take back: {len(rows):,}; already as before: {back:,}")
         else:
             want, other, wrong = (*RULES[a.rule](con), {}) if a.rule else read_values(a.values)
             plan = make_plan(con, want, [a.rule] if a.rule else a.source, wrong)

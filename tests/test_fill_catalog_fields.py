@@ -199,13 +199,13 @@ def test_a_failed_receipt_writes_nothing(env, monkeypatch):
     assert env.dump() == ROWS
 
 
-def test_the_way_back_reads_every_cell_of_a_long_receipt(capsys):
+def test_the_way_back_reads_every_cell_of_a_long_receipt():
     con = sqlite3.connect(":memory:", isolation_level=None)
     con.executescript(SCHEMA)
     con.executemany("INSERT INTO series VALUES (?,'a','t',NULL,?,'X','open')", [(f"a:{i}", "u" if i % 3 else None) for i in range(1100)])
     receipt = [(f"a:{i}", "unit", None, "u") for i in range(1100)]
-    assert sorted(T.still_filled(con, receipt)) == sorted((f"a:{i}", "unit", "u", None) for i in range(1100) if i % 3)
-    assert "already as before: 367" in capsys.readouterr().out
+    out, back = T.still_filled(con, receipt)
+    assert back == 367 and sorted(out) == sorted((f"a:{i}", "unit", "u", None) for i in range(1100) if i % 3)
     con.execute("DELETE FROM series WHERE series_id='a:999'")
     with pytest.raises(T.Refused, match="no row"):
         T.still_filled(con, receipt)
@@ -247,6 +247,7 @@ def d1(env, tmp_path, monkeypatch):
     assert env.apply("--values", v, "--source", "a") == 0
     d.sha = T.plan_sha256([(*x, None) for x in T.read_receipt(env.receipt)])
     d.undo = str(tmp_path / "d1_undo.tsv")
+    monkeypatch.setattr(T.catalog_path, "catalog_path", lambda: env.path)
     d.args = ("--of", env.receipt, "--plan-sha256", d.sha)
     return d
 
@@ -262,6 +263,24 @@ def test_d1_gets_the_cells_of_the_local_receipt_and_goes_back(env, d1, monkeypat
     assert not any("UPDATE" in s for s in d1.sent[n:]) and not os.path.exists(d1.undo + "2")
     assert T.main(["--d1", "undo", "--of", d1.undo]) == 0
     assert d1.dump() == ROWS, "blank text comes back as it was"
+
+
+def test_d1_gets_nothing_before_the_local_fill_is_complete(env, d1, capsys):
+    c = sqlite3.connect(env.path)
+    c.execute("UPDATE series SET unit=NULL WHERE series_id='a:1'")
+    c.commit()
+    c.close()
+    assert T.main(["--d1", "apply", *d1.args, "--receipt", d1.undo]) == 1
+    assert "not complete: 1 of 4" in capsys.readouterr().out and d1.sent == [] and not os.path.exists(d1.undo)
+
+
+def test_d1_undo_after_a_run_that_died_in_its_receipt(env, d1, capsys):
+    assert T.main(["--d1", "apply", *d1.args, "--receipt", d1.undo]) == 0
+    with open(d1.undo, "a", encoding="utf-8", newline="") as fh:
+        fh.write("a:99\tunit\tN")
+    assert T.main(["--d1", "verify", "--of", d1.undo, "--plan-sha256", "0" * 64]) == 1 and "not a whole receipt" in capsys.readouterr().out
+    assert T.main(["--d1", "undo", "--of", d1.undo]) == 0 and "is left out" in capsys.readouterr().out
+    assert d1.dump() == ROWS
 
 
 def test_d1_blocks_fit_the_command_line_and_hold_every_cell(monkeypatch):
