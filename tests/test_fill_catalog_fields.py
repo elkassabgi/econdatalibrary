@@ -91,6 +91,31 @@ def test_fills_only_empty_cells_and_goes_back_exactly(env, capsys):
     assert env.run("--undo", env.receipt, "--apply") == 0 and env.dump() == ROWS, "a second undo changes nothing"
 
 
+def test_a_wrong_value_is_replaced_only_when_the_list_names_it(env, tmp_path, capsys):
+    v = tmp_path / "w.tsv"
+    head = "series_id\tfield\tvalue\told\n"
+    v.write_text(head + "a:3\tunit\tnew unit\tother\na:1\tunit\tu\t\n", encoding="utf-8")
+    assert env.apply("--values", str(v), "--source", "a") == 0 and env.cell("a:3") == "old unit", "another value than the list says"
+    assert env.run("--undo", env.receipt, "--apply") == 0
+    os.remove(env.receipt)
+    v.write_text(head + "a:3\tunit\tnew unit\told unit\na:1\tunit\tu\told unit\n", encoding="utf-8")
+    assert env.apply("--values", str(v), "--source", "a") == 0
+    assert (env.cell("a:3"), env.cell("a:1")) == ("new unit", "u")
+    assert env.run("--values", str(v), "--source", "a") == 0 and "cells to fill: 0; already have this value: 2" in capsys.readouterr().out
+    assert env.run("--undo", env.receipt, "--apply") == 0 and env.dump() == ROWS
+
+
+def test_d1_replaces_a_named_value(env, d1, tmp_path):
+    v = tmp_path / "w.tsv"
+    v.write_text("series_id\tfield\tvalue\told\na:3\tunit\tnew unit\told unit\n", encoding="utf-8")
+    os.remove(env.receipt)
+    assert env.apply("--values", str(v), "--source", "a") == 0
+    sha = T.plan_sha256([(*x, None) for x in T.read_receipt(env.receipt)])
+    assert T.main(["--d1", "apply", "--of", env.receipt, "--plan-sha256", sha, "--receipt", d1.undo]) == 0
+    assert [x[4] for x in d1.dump() if x[0] == "a:3"] == ["new unit"]
+    assert T.main(["--d1", "undo", "--of", d1.undo]) == 0 and d1.dump() == ROWS
+
+
 @pytest.mark.parametrize("theirs", ["u", "theirs"])
 def test_a_cell_changed_by_another_writer_between_two_batches_stops_the_run(env, monkeypatch, capsys, theirs):
     """Each batch is its own transaction. "u" is the value we wanted too: the cell is not ours, so it may not be undone as ours."""

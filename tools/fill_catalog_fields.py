@@ -1,7 +1,8 @@
 """Fill EMPTY unit and frequency cells of the catalogue from a list, or from a rule. A plan by default.
 
 core/broaden_catalog.py catalogues a series with an empty unit ("honest", never fabricated). This tool is the way to
-fill it later, when the unit is known from the publisher's own words. It never replaces a value that is there.
+fill it later, when the unit is known from the publisher's own words. It replaces a value that is there only when the list
+names that value (column `old`): "mtCO2" by "MtCO2e", say.
 
   python tools/fill_catalog_fields.py --source adb --values units.tsv              # the plan; writes nothing
   python tools/fill_catalog_fields.py --rule noaa                                  # the plan of a built-in rule
@@ -13,11 +14,11 @@ fill it later, when the unit is known from the publisher's own words. It never r
 THE LIST is UTF-8, tab-separated, with a header line that has series_id, field and value (more columns are allowed and
 ignored). `field` is unit or frequency; rows with another field are counted and left out (geography is in the search
 index, so it needs another tool). A series that the publisher gives no unit for is left out of the list, never sent
-with an empty value.
+with an empty value. An optional column `old` states the value that the cell has now and that is wrong.
 
 REFUSED before anything is written: a field value that is empty, too long or has a line break or tab; two values for one cell;
 a series that is not in the catalogue, or is in a source that was not named; a licence that is not reservable.
-A cell that has another value already is KEPT and counted.
+A cell that has another value already (and not the one in `old`) is KEPT and counted.
 
 The plan prints a sha256 of its cells (id, field, old, new). --apply makes the plan again and writes only when it is that
 same plan, so what was reviewed is what is written.
@@ -65,9 +66,9 @@ class Refused(RuntimeError):
     pass
 
 
-def read_values(path: str) -> tuple[dict, collections.Counter]:
-    """{(series_id, field): value} and the count of rows with a field this tool does not fill."""
-    out, other = {}, collections.Counter()
+def read_values(path: str) -> tuple[dict, collections.Counter, dict]:
+    """{(series_id, field): value}, the count of rows with a field this tool does not fill, {(series_id, field): wrong value}."""
+    out, other, wrong = {}, collections.Counter(), {}
     with open(path, encoding="utf-8", newline="") as fh:
         r = csv.DictReader(fh, delimiter="\t", quoting=csv.QUOTE_NONE)
         if not {"series_id", "field", "value"} <= set(r.fieldnames or ()):
@@ -77,7 +78,9 @@ def read_values(path: str) -> tuple[dict, collections.Counter]:
                 other[row["field"]] += 1
                 continue
             _put(out, row["series_id"], row["field"], row["value"], f"{path} line {r.line_num}")
-    return out, other
+            if row.get("old"):
+                _put(wrong, row["series_id"], row["field"], row["old"], f"{path} line {r.line_num}, old")
+    return out, other, wrong
 
 
 def _put(out: dict, sid, field, value, where) -> None:
@@ -105,7 +108,7 @@ def rule_noaa(con) -> tuple[dict, collections.Counter]:
 RULES = {"noaa": rule_noaa}
 
 
-def make_plan(con, want: dict, sources: list[str]) -> dict:
+def make_plan(con, want: dict, sources: list[str], wrong: dict) -> dict:
     """{"fill": [(series_id, field, old, new, source)], "same": n, "kept": Counter((old, new))}. Raises Refused."""
     ok = {r[0] for r in con.execute("SELECT license_id FROM license WHERE reservable=1")}
     have = {}
@@ -122,10 +125,10 @@ def make_plan(con, want: dict, sources: list[str]) -> dict:
     fill, same, kept = [], 0, collections.Counter()
     for (sid, field), new in want.items():
         old = have[sid][1 + FIELDS.index(field)]
-        if old is None or not str(old).strip():
-            fill.append((sid, field, old, new, have[sid][0]))
-        elif old == new:
+        if old == new:
             same += 1
+        elif _blank(old) or old == wrong.get((sid, field)):
+            fill.append((sid, field, old, new, have[sid][0]))
         else:
             kept[(field, old, new)] += 1
     fill.sort()
@@ -366,8 +369,8 @@ def main(argv=None) -> int:
         if a.undo:
             rows = still_filled(con, read_receipt(a.undo))
         else:
-            want, other = RULES[a.rule](con) if a.rule else read_values(a.values)
-            plan = make_plan(con, want, [a.rule] if a.rule else a.source)
+            want, other, wrong = (*RULES[a.rule](con), {}) if a.rule else read_values(a.values)
+            plan = make_plan(con, want, [a.rule] if a.rule else a.source, wrong)
             report(plan, other, "series without a rule, by code" if a.rule else "rows with a field this tool does not fill")
             rows = [(sid, f, old, new) for sid, f, old, new, _s in plan["fill"]]
             if a.plan_sha256 and a.plan_sha256 != plan_sha256(plan["fill"]):
