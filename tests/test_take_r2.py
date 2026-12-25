@@ -112,6 +112,8 @@ class Env:
 def env(tmp_path, monkeypatch):
     monkeypatch.setattr(cutover, "FLAG_PATH", str(tmp_path / "no" / "CUTOVER"))
     monkeypatch.setattr(T, "command_lines", lambda: [(1, "python other.py")])
+    monkeypatch.setattr(T, "who", lambda pid: (None, "a made process"))
+    monkeypatch.setattr(K, "below_normal", lambda: "a test does not change its own priority")
     monkeypatch.setattr(T, "program_fixed", lambda data, commit: None)
     monkeypatch.setattr(T, "SPARE", 0)
     return Env(tmp_path)
@@ -701,3 +703,122 @@ def test_a_process_that_is_lower_already_stays_there(monkeypatch, have, want):
     monkeypatch.setattr(K, "os", types.SimpleNamespace(name="posix"))
     monkeypatch.setitem(sys.modules, "psutil", types.SimpleNamespace(Process=Proc))
     assert K.below_normal() == f"nice {want}" and Proc.now == want
+
+
+# ---- a process of another account: it shows no command line (a made list, never the processes of this computer) ---------------
+
+BORN = dt.datetime(2026, 12, 24, 10, 0, 0, tzinfo=dt.timezone.utc).timestamp() + 0.4
+SERVICE = (4321, "2026-12-24T10:00:00Z")
+
+
+class Proc:
+    """One line of the made list. line: its command line, or an error to raise. name None: Windows does not even give the name."""
+
+    def __init__(self, pid, name, line, born=BORN, up=900):
+        self.pid, self._name, self._line, self._born, self._up, self.info = pid, name, line, born, up, {"pid": pid, "name": name}
+
+    def _give(self, x):
+        import psutil
+        if x is None or x is psutil.AccessDenied:
+            raise psutil.AccessDenied(self.pid)
+        if x is psutil.NoSuchProcess:
+            raise psutil.NoSuchProcess(self.pid)
+        return x
+
+    def name(self):
+        return self._give(self._name)
+
+    def cmdline(self):
+        return self._give(self._line)
+
+    def create_time(self):
+        return self._give(self._born)
+
+    def ppid(self):
+        return self._give(self._up)
+
+
+@pytest.fixture
+def made(monkeypatch):
+    import psutil
+
+    def table(*rows):
+        by = {r.pid: r for r in (*rows, Proc(900, "svchost.exe", None))}
+
+        def one(pid=None):
+            if pid not in by:
+                raise psutil.NoSuchProcess(pid)
+            return by[pid]
+        monkeypatch.setattr(psutil, "process_iter", lambda *a, **k: iter(list(by.values())))
+        monkeypatch.setattr(psutil, "Process", one)
+        return by
+    return table
+
+
+def test_only_a_process_that_can_be_a_writer_and_shows_nothing_is_unread(made):
+    import psutil
+    made(Proc(4, "System", None), Proc(5, "MsMpEng.exe", None), Proc(6, "python.exe", ["python", "x.py"]), Proc(7, "Python3.14", None),
+         Proc(8, None, None), Proc(9, "pythonw.exe", []), Proc(10, "py.exe", psutil.NoSuchProcess), Proc(11, None, ["seen"]),
+         Proc(os.getpid(), "python.exe", ["me"]))
+    assert T.command_lines() == [(6, "python x.py"), (7, None), (8, None), (9, None), (11, None)]
+
+
+def test_what_the_kernel_started_with_no_name_is_not_asked_and_nothing_else_passes(made, monkeypatch):
+    """"Secure System" of Windows has no name for psutil and no command line for anybody (seen on 2026-12-25): the tools could never run."""
+    monkeypatch.setattr(T, "KERNEL", 4)
+    made(Proc(1208, None, None, up=4), Proc(1209, None, None, up=5), Proc(1210, None, None, up=None), Proc(1211, "python.exe", None, up=4))
+    assert T.command_lines() == [(1209, None), (1210, None), (1211, None)]
+
+
+def test_a_service_that_is_no_python_never_stops_the_tool(made, tmp_path):
+    made(Proc(4, "System", None), Proc(5, "MsMpEng.exe", None), Proc(6, "node.exe", None))
+    assert T.writer("cbs_nl", str(tmp_path / "data")) is None
+
+
+def test_a_python_service_is_named_and_passes_only_with_its_number_and_its_start(made, tmp_path):
+    made(Proc(4321, "python.exe", None))
+    d = str(tmp_path / "data")
+    why = T.writer("cbs_nl", d)
+    for part in ("process 4321", "python.exe", "started 2026-12-24T10:00:00Z", "parent 900 svchost.exe", "--not-a-writer 4321@2026-12-24T10:00:00Z"):
+        assert part in why, part
+    assert T.writer("cbs_nl", d, [SERVICE]) is None
+    for other in (4321, (4322, SERVICE[1]), (4321, "2026-12-24T10:00:01Z")):
+        assert "cannot be read" in T.writer("cbs_nl", d, [other]), "the number went to another process, or nobody named the start"
+
+
+def test_a_second_unread_process_and_a_readable_writer_are_still_seen(made, tmp_path):
+    d = str(tmp_path / "data")
+    made(Proc(4321, "python.exe", None), Proc(4400, "python.exe", None))
+    assert "process 4400" in T.writer("cbs_nl", d, [SERVICE])
+    made(Proc(4321, "python.exe", ["python", "-m", "jobs.ingest_cbs_nl"]))
+    assert "a program of cbs_nl runs (process 4321)" in T.writer("cbs_nl", d, [SERVICE]), "it shows its line now, so the line counts"
+
+
+def test_a_process_with_no_start_or_that_is_gone_cannot_be_named(made, tmp_path):
+    made(Proc(4321, "python.exe", None, born=None))
+    why = T.writer("cbs_nl", str(tmp_path / "data"), [SERVICE])
+    assert "a time that cannot be read" in why and "--not-a-writer" not in why
+    assert T.who(77)[0] is None
+
+
+@pytest.mark.parametrize("bad", ["4321", "4321@", "@2026-12-24T10:00:00Z", "4321@2026-12-24", "x@2026-12-24T10:00:00Z"])
+def test_the_name_of_a_process_is_whole(env, bad):
+    env.list(CBS)
+    with pytest.raises(SystemExit):
+        env.run("--not-a-writer", bad)
+
+
+def test_the_apply_with_a_named_service(env, monkeypatch, made):
+    monkeypatch.undo()                                                    # the real command_lines and who, on the made list
+    monkeypatch.setattr(cutover, "FLAG_PATH", str(env.t / "no" / "CUTOVER"))
+    monkeypatch.setattr(T, "SPARE", 0)
+    monkeypatch.setattr(K, "below_normal", lambda: "")
+    import psutil
+    p = Proc(4321, "python.exe", None)
+    monkeypatch.setattr(psutil, "process_iter", lambda *a, **k: iter([p]))
+    monkeypatch.setattr(psutil, "Process", lambda pid=None: p)
+    env.list(CBS)
+    assert env.run("--apply") == 2 and env.read(CBS) == MINE and env.asked == []
+    assert env.run("--not-a-writer", "4321@2026-12-24T10:00:00Z", "--apply") == 0 and env.read(CBS) == CLOUD
+    r = json.loads(open(os.path.join(env.out, "apply.json"), encoding="utf-8").read())
+    assert r["not_a_writer"] == ["4321@2026-12-24T10:00:00Z"] and r["ended_ok"] == []

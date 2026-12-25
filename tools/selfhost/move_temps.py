@@ -14,7 +14,7 @@ tests/test_move_temps.py reads that code and fails when a program writes another
 IT REFUSES, and moves nothing: after the CUTOVER flag; when --stopped does not name each program with its evidence; when
 the writers' hold does not stand (S4: logs/STOP_DISPATCH and logs/local_heavy.DONE; with --pause, for SB3,
 where these two are not made: the guard's .PAUSED mark of each of the four jobs, younger than PAUSE_MAX_MIN);
-when a program of a store runs or nobody can say so; when one temporary file was
+when a program of a store runs or nobody can say so (a process of another account: take_r2.py, --not-a-writer); when one temporary file was
 written at or after the stop (somebody still writes); a link in the place of a file or a folder.
 BEFORE EACH FILE it looks again at the hold (the locks, and the two files or the four marks) and at the file's write time;
 before each store it looks again for its programs.
@@ -92,16 +92,16 @@ def hold(data: str, pause: bool) -> list:
     return S.holds(data, ()) + pauses(data) if pause else S.holds(data)
 
 
-def programs(data: str) -> list:
-    return [w for s in SUFFIXES if (w := T.writer(s, data))]
+def programs(data: str, ok=()) -> list:
+    return [w for s in SUFFIXES if (w := T.writer(s, data, ok))]
 
 
-def check_stopped(path: str, data: str, pause: bool = False) -> int:
+def check_stopped(path: str, data: str, pause: bool = False, ok=()) -> int:
     """The time of the stop in ns, when each program has its evidence, the hold stands and no program runs."""
     st = K.read_json(path)
     if set(st["programs"]) != set(SUFFIXES) or not all(isinstance(v, str) and v.strip() for v in st["programs"].values()):
         raise K.Refused("--stopped must say for each of the four programs how one knows that it stopped")
-    why = hold(data, pause) + programs(data)
+    why = hold(data, pause) + programs(data, ok)
     if why:
         raise K.Refused("; ".join(why))
     when = K.parse_utc(st["stopped_utc"]).timestamp()
@@ -147,7 +147,7 @@ def run(a) -> int:
     t0, out, data = time.monotonic(), K.out_dir(a.out), os.path.abspath(a.data)
     if K._within(os.path.normcase(os.path.realpath(out)), os.path.normcase(os.path.realpath(data))):
         raise K.Refused("--out must be outside the store")
-    stop = check_stopped(a.stopped, data, a.pause)
+    stop = check_stopped(a.stopped, data, a.pause, a.not_a_writer)
     todo = find(data)
     for key, _st in todo:
         p = os.path.join(data, *key.split("/"))
@@ -162,7 +162,7 @@ def run(a) -> int:
             try:
                 part = key.split("/")[0], st
                 if part not in seen:
-                    seen[part] = T.writer(st, data)
+                    seen[part] = T.writer(st, data, a.not_a_writer)
                 if seen[part]:
                     raise RuntimeError(seen[part])
                 if why := hold(data, a.pause):
@@ -172,12 +172,13 @@ def run(a) -> int:
             except Exception as e:                                        # noqa: BLE001 - counted, the next file goes on
                 bad[key] = f"{type(e).__name__}: {e}" if type(e) is RuntimeError else type(e).__name__
         left = [k for k, _s in find(data)] if a.apply else []
-        late = programs(data) if a.apply else []
+        late = programs(data, a.not_a_writer) if a.apply else []
         secs = round(time.monotonic() - t0, 1)
         mode = "apply" if a.apply else "plan"
         K.write_json(os.path.join(out, f"temps.{mode}.json"), {
             "utc": K.utcnow(), "mode": mode, "hold": "pause" if a.pause else "switch",
             "found": [k for k, _s in todo], "moved": moved, "failed": bad, "left": left, "programs_after": late,
+            "not_a_writer": sorted(f"{p}@{t}" for p, t in a.not_a_writer),
             "seconds": secs, "stopped_sha256": K.sha256_file(a.stopped)})
     finally:
         lock.close()
@@ -197,6 +198,7 @@ def main(argv=None) -> int:
     for x in ("--data", "--stopped", "--out"):
         ap.add_argument(x, required=True)
     ap.add_argument("--pause", action="store_true", help="SB3: ask for the four .PAUSED marks, not the two hold files")
+    ap.add_argument("--not-a-writer", metavar="PID@START", type=T.named, action="append", default=[], help="as in take_r2.py")
     ap.add_argument("--apply", action="store_true")
     a = ap.parse_args(argv)
     try:
