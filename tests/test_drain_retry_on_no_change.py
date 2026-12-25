@@ -832,6 +832,14 @@ def test_a_units_own_turn_on_the_workstation_makes_the_csvs_of_a_file_level_with
     assert len(r2rig.blob.keys) == 2 and r2rig.queue() == {} and sorted(s["cleared_ids"]) == _ids(2)
 
 
+def test_a_check_that_the_caller_gives_is_not_replaced(r2rig):
+    f, md5, holder = r2rig.r2
+    holder["s3"] = _S3("0" * 32, f.stat().st_size)                     # the own check would hold both back
+    r2rig.seed(SRC, _ids(2))
+    orchestrate._drain_csv_retry_queue(_OwnTurn(), r2rig.blob, r2rig.state, id_gate=lambda ids: (ids[:1], ids[1:]))
+    assert holder["s3"].heads == [] and set(r2rig.queue()) == {_ids(2)[1]}
+
+
 def test_the_check_of_a_units_own_turn_has_an_end(r2rig, clock, monkeypatch, capsys):
     f, md5, holder = r2rig.r2
     holder["s3"] = _S3(md5, f.stat().st_size, head_s=orchestrate._IN_TURN_CHECK_S + 1)
