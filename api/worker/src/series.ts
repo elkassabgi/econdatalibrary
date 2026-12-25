@@ -47,7 +47,7 @@
 // ---------------------------------------------------------------------------
 
 import type { Env, SeriesRow, SourceRow, LicenseRow } from "./types.ts";
-import { unknownOrReplaced } from "./replacedIds.ts";
+import { closingNote, unknownOrReplaced } from "./replacedIds.ts";
 import { etrNote, headerRows, idbDatasetUrl, IDB_CAVEAT } from "./seriesHeader.ts";
 import { sourceCitation } from "./citation.ts";
 import { dataWarning, seriesNote, withDataWarning } from "./sourceNotices.ts";
@@ -177,6 +177,7 @@ async function citationHeader(seriesId: string, series: SeriesRow, env: Env): Pr
     headerRows("Caveat", source === "idb" ? IDB_CAVEAT : source === "etr" ? etrNote(seriesId) : null) +
     headerRows("WARNING", dataWarning(seriesId)) +
     headerRows("Note", seriesNote(seriesId).data_note) +
+    headerRows("Note", (await closingNote(seriesId, env)).data_note) +
     row("Homepage", src?.homepage) +
     row("Terms", src?.terms_url) +
     row("Cite as", citation) +

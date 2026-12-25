@@ -371,8 +371,9 @@ def _duck_source(res) -> str:
     return "[%s]" % ", ".join("'%s'" % p for p in paths)
 
 
-def _series_csv_bytes(series_id: str) -> bytes:
-    """Project one series to CSV bytes via the econdl resolver (the contract shape)."""
+def _series_csv_bytes(series_id: str, rows_of=None) -> bytes:
+    """Project one series to CSV bytes via the econdl resolver (the contract shape).
+    rows_of: resolution -> its rows, or None to read them here (updater/open_table.py)."""
     from econdl import _resolve
     res = _resolve.resolve(series_id)
     if _MAX_ROWS:
@@ -389,7 +390,7 @@ def _series_csv_bytes(series_id: str) -> bytes:
             n = n or 0
         if n > _MAX_ROWS:
             raise TooLarge(f"{n:,} rows > {_MAX_ROWS:,}; use the streaming path")
-    table = _resolve.csv_rows(res, _resolve.read_native(res))
+    table = _resolve.csv_rows(res, _resolve.read_native(res, rows_of(res) if rows_of else None))
     buf = io.StringIO()
     w = csv.writer(buf, lineterminator="\n")   # match the dev shim / Worker byte-for-byte
     if res.tidy_ok:

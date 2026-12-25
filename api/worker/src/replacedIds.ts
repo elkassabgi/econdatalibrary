@@ -12,6 +12,8 @@
 // NEVER A 410 WITHOUT A NEW SERIES. Only new ids that are in the catalogue are named; when there is none, 404. So an id
 // that only looks like an old one stays unknown.
 // No redirect: a new series is not the same thing as the old one (another set of rows, sometimes several series).
+// WHILE THE OLD ROW IS STILL THERE beside its new ones, the old id answers as before, and data_note in metadata.json and the
+// Note of the CSV say which ids take its place (closingNote). It is the same rule and the same look, so the sentence of today and the 410 of later name the same ids.
 // ---------------------------------------------------------------------------
 import type { Env } from "./types.ts";
 import { json, dbForSeries, notFound, sourceOf } from "./util.ts";
@@ -154,8 +156,8 @@ function ruleFor(seriesId: string, env: Env): { rule: Rule; old: Old } | null {
 
 export interface Replaced { detail: string; new_ids: string[]; obs_date?: string }
 
-/** For an id that a caller did not find in the catalogue: its new ids and the sentence, or null. */
-export async function replacedBy(seriesId: string, env: Env): Promise<Replaced | null> {
+/** The new ids of an old id that are in the catalogue, with the sentence, and if the old row is there too; null = no rule, or none. */
+async function look(seriesId: string, env: Env): Promise<(Replaced & { alive: boolean }) | null> {
   const hit = ruleFor(seriesId, env);
   if (!hit) return null;
   const { rule, old } = hit;
@@ -165,7 +167,7 @@ export async function replacedBy(seriesId: string, env: Env): Promise<Replaced |
     .prepare("SELECT series_id, title, start_date, end_date FROM series WHERE series_id IN (SELECT value FROM json_each(?))")
     .bind(JSON.stringify([seriesId, ...old.ids])).all<NewId>();
   const rows = new Map((r.results ?? []).map((x) => [x.series_id, x]));
-  if (rows.has(seriesId)) return null;                       // the old id lives
+  const alive = rows.has(seriesId);
   const found: string[] = [];
   if (old.among) {
     // CROSS JOIN = the ranges first, then the primary key for each: never a scan of the catalogue
@@ -182,7 +184,22 @@ export async function replacedBy(seriesId: string, env: Env): Promise<Replaced |
   if (!new_ids.length) return null;
   const list = new_ids.slice(0, NAMED).map((id) => (rows.get(id)!.title ? `${id} = ${rows.get(id)!.title}` : id)).join("; ") +
     (new_ids.length > NAMED ? `; and ${new_ids.length - NAMED} more, see new_ids` : "");
-  return { detail: rule.say(list, new_ids.length, old), new_ids, ...(old.obs_date ? { obs_date: old.obs_date } : {}) };
+  return { alive, detail: rule.say(list, new_ids.length, old), new_ids, ...(old.obs_date ? { obs_date: old.obs_date } : {}) };
+}
+
+/** For an id that a caller did not find in the catalogue: its new ids and the sentence, or null. Null also when the old id lives. */
+export async function replacedBy(seriesId: string, env: Env): Promise<Replaced | null> {
+  const r = await look(seriesId, env);
+  if (!r || r.alive) return null;
+  const { alive: _, ...said } = r;
+  return said;
+}
+
+/** For a living old id whose new series are there: the sentence and the ids; {} for every other id. */
+export async function closingNote(seriesId: string, env: Env): Promise<{ data_note?: string; new_ids?: string[] }> {
+  const r = await look(seriesId, env);
+  if (!r?.alive) return {};
+  return { data_note: r.detail.replace("This series number is closed", "This series number will close"), new_ids: r.new_ids };
 }
 
 /** The answer for an id that is not in the catalogue: 410 with the new ids, or 404. */

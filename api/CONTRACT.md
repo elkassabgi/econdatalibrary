@@ -52,7 +52,9 @@ Status contract: **200** with ≥1 row; **404** `{"error":"not_found",...}` if t
 of a source with a rule in `api/worker/src/replacedIds.ts` that is switched on, when the id is out of the catalog and its new
 ids are in it. `new_ids` has all of them; `obs_date` is added when the old id was one date of the new series. There is no
 redirect: the new series is not the same set of rows. A bundle that names the id lists it under `econdl:unresolved` with a
-reason starting `id_replaced:`;
+reason starting `id_replaced:`. While the old id is still in the catalog beside its new ones it answers **200**; `metadata.json` then
+says in `data_note` that the id will close and names the new ids, with all of them in `new_ids`, and the comment header of the `.csv`
+has the same sentence (`Note:`);
 **404** `{"error":"no_published_values","series_id":...,"detail":...}` if the publisher shows no number for any
 period of the series (`"BEA withholds all values of this series"` or `"BEA shows no number for this series"`; a
 retry changes nothing; `metadata.json` still answers 200, with that sentence in `no_published_values` and `null` for

@@ -253,6 +253,11 @@ class Result:
     # (other than 0), "zeros", "covered", "allowed_by", "sample"}]. run_once writes them to state.db's values_withdrawn (one row for each group and
     # time, so a repeated entry is one row); health and the daily mail show them. None (default) = nothing to say.
     withdrawn_numbers: list | None = None
+    # NEW EDITIONS THAT WAIT FOR A PERSON, because the publisher dropped many of the numbers that we store: [{"group", "since",
+    # "n", "of", "sample", "id"}], ALL that wait now. run_once puts them in the place of the earlier ones (state.db's
+    # editions_refused); health and the daily mail name each one every day, with the command that accepts it
+    # (tools/accept_edition.py). [] = none waits any more. None (default) = nothing to say.
+    refused_editions: list | None = None
     # A UNIT'S OWN TURN END (2026-11-24, phase B review B1 of the istat window_stop PRs). The epoch time at which
     # the FETCHER's own per-turn cap ends this turn (istat's AQUEDUCT_ISTAT_TURN_MAX_MIN), set only when that is
     # earlier than the run ceiling. run_once bounds this unit's whole CSV phase by it exactly as by the run ceiling

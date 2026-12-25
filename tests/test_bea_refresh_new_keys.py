@@ -16,6 +16,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from core import bea_four as B  # noqa: E402
 from core import bea_regional as R  # noqa: E402
+from core import cutover  # noqa: E402
 from tests import test_prepare_bea_four as F  # noqa: E402
 from tests.test_bea_sound_refresh import D, _rows, _write, store  # noqa: E402, F401 - store is a fixture
 from tests.test_prepare_bea_four import bea, place  # noqa: E402, F401 - fixtures
@@ -90,6 +91,15 @@ class Web:
         return n
 
 
+@pytest.fixture(autouse=True)
+def mark(monkeypatch, tmp_path_factory):
+    """The mark of the switch, on a computer of its own."""
+    m = tmp_path_factory.mktemp("mark") / "CUTOVER"
+    m.write_text("")
+    monkeypatch.setattr(cutover, "FLAG_PATH", str(m))
+    return m
+
+
 @pytest.fixture
 def web(store, monkeypatch, tmp_path_factory):  # noqa: F811
     import requests
@@ -142,7 +152,25 @@ def test_a_file_with_old_keys_is_not_asked_for_and_is_named(web, capsys):
     was = {rel: (web.dir / rel).read_bytes() for rel in files}
     assert _go().status == "ok"
     assert web.log == [] and all((web.dir / r).read_bytes() == b for r, b in was.items())
-    assert "still have the old form (they collide across tables, R1104): Regional 2 file(s), ITA 1 file(s), GDPbyIndustry 1 file(s)" in capsys.readouterr().out
+    assert "still have the old form (old keys collide across tables, R1104): Regional 2 file(s), ITA 1 file(s), GDPbyIndustry 1 file(s)" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("state", ["no mark", "cannot be read"])
+def test_before_the_switch_no_file_of_the_five_sets_is_refreshed_and_the_others_are(web, mark, monkeypatch, capsys, state):
+    if state == "no mark":
+        mark.unlink()
+    else:
+        monkeypatch.setattr(cutover, "is_cut_over", lambda: True)
+        monkeypatch.setattr(cutover, "FLAG_PATH", str(mark) + "_not_seen")
+    _file(web, CA, STORED)                                                  # even with new keys and a new edition at BEA
+    web.zips["CAGDP2"] = (DAY1, _zip({"CAGDP2": _csv("CAGDP2", {**SAME, ("3", "01001"): [5, 7]})}))
+    was = {p: p.read_bytes() for p in web.dir.rglob("*") if p.is_file()}
+    r = _go()
+    assert r.status == "ok" and web.log == [], "BEA's file server is not asked"
+    assert (web.dir / CA).read_bytes() == was[web.dir / CA] and not _state(web, CA)
+    assert r.changed_keys and not [k for k in r.changed_keys if k.startswith("CAGDP2")], "the old sets go on, and no new CSV is owed"
+    assert {str(p.relative_to(web.dir).parts[0]) for p, b in was.items() if p.suffix == ".parquet" and p.read_bytes() != b} <= set(fetcher.SOUND)
+    assert "they wait for the switch to our own server (old keys collide across tables, R1104): Regional 1 file(s)" in capsys.readouterr().out
 
 
 def test_a_zip_is_loaded_when_it_changes_and_only_then(web, capsys):
@@ -258,6 +286,66 @@ def test_stored_numbers_that_the_new_edition_does_not_have(web, capsys):
     rows = _rows(str(web.dir / CA))
     assert r.status == "ok" and len(rows) == 40 and rows[-1][2] == 9.0, "4 numbers: kept as last published, the rest is merged"
     assert "1 file(s) hold numbers that BEA's new edition does not have" in capsys.readouterr().out
+
+
+def test_a_person_accepts_an_edition_that_dropped_many_numbers(web, mark, tmp_path, capsys):
+    from tools import accept_edition as A
+    from updater import state as S
+    from updater.published_values import value_lines
+    many = {("3", f"{a:05d}"): [a, a] for a in range(1001, 1021)}
+    _file(web, CA, [(f"CAGDP2:{c}:{a}", D(y), float(v[0])) for (c, a), v in many.items() for y in (Y - 1, Y)])
+    lost = list(many)[:3]
+    new = {**{k: v for k, v in many.items() if k not in lost}, ("3", "01020"): [1020, 9], ("3", "01099"): [7, 7]}
+    web.zips["CAGDP2"] = (DAY1, _zip({"CAGDP2": _csv("CAGDP2", new)}))
+    db = S.StateStore(str(tmp_path / "state.db"))
+    try:
+        wait, = _go().refused_editions
+        assert (wait["group"], wait["n"], wait["of"], wait["since"]) == (CA, 6, 40, dt.date.today().isoformat())
+        db.put_editions_refused("bea", [{**wait, "group": "Regional/OLD.parquet"}])
+        db.put_editions_refused("bea", [{**wait, "since": "2026-12-02"}])
+        line, = value_lines(db.db, dt.datetime.now(dt.timezone.utc) + dt.timedelta(days=400))
+        assert f"bea {CA}: NOT RENEWED since 2026-12-02" in line and "no row for 6 of 40 stored numbers, e.g. CAGDP2:3:01001" in line
+        assert f"py tools/accept_edition.py bea {CA} {wait['id']} --by NAME" in line
+        # the next pass: the same edition is not loaded again, and it still waits since the first day
+        st = json.loads((web.dir / fetcher.GROUP_STATE).read_text())
+        st[CA]["refused"]["since"] = "2026-12-02"
+        (web.dir / fetcher.GROUP_STATE).write_text(json.dumps(st))
+        web.log.clear()
+        r = _go()
+        assert web.take("GET") == [] and r.status == "partial" and "a person must look" in r.error
+        assert r.refused_editions == [{**wait, "since": "2026-12-02"}]
+        # another edition with the same loss: loaded, refused, the same day
+        web.zips["CAGDP2"] = (DAY2, _zip({"CAGDP2": _csv("CAGDP2", new)}))
+        r = _go()
+        assert web.take("GET") == ["CAGDP2"] and r.refused_editions[0]["since"] == "2026-12-02" and r.refused_editions[0]["id"] == wait["id"]
+        # the command
+        capsys.readouterr()
+        assert A.main(["bea"]) == 0 and "1 edition(s) wait" in capsys.readouterr().out
+        for args in (["bea", CA, "0" * 32, "--by", "A. Reader"], ["bea", CA, wait["id"]], ["bea", "Regional/X.parquet", wait["id"], "--by", "A"]):
+            assert A.main(args) == 1 and "refused:" in capsys.readouterr().out
+        mark.unlink()
+        assert A.main(["bea", CA, wait["id"], "--by", "A. Reader"]) == 1 and "no switch mark" in capsys.readouterr().out
+        assert not (web.dir / fetcher.ACCEPTED).exists()
+        mark.write_text("")
+        assert A.main(["bea", CA, wait["id"], "--by", "A. Reader"]) == 0
+        capsys.readouterr()
+        r = _go()
+        rows, out = _rows(str(web.dir / CA)), capsys.readouterr().out
+        assert r.status == "ok" and r.refused_editions == [] and not _state(web, CA).get("refused")
+        assert len(rows) == 42 and ("CAGDP2:3:01001", D(Y), 1001.0) in [x[:3] for x in rows], "the dropped numbers stay as last published"
+        assert ("CAGDP2:3:01020", D(Y), 9.0) in [x[:3] for x in rows] and "accepted by A. Reader" in out
+        assert "1 series of 1 file(s) are new at BEA" in out and "CAGDP2.parquet': 1" in out
+        db.put_editions_refused("bea", r.refused_editions)
+        assert value_lines(db.db, dt.datetime.now(dt.timezone.utc)) == []
+        # these numbers are not asked about again: the next edition is without them too, and without 4 others (a few are kept)
+        web.zips["CAGDP2"] = ("Fri, 04 Dec 2026 13:30:00 GMT", _zip({"CAGDP2": _csv("CAGDP2", {k: v for k, v in new.items() if k not in list(many)[3:5]})}))
+        r = _go()
+        assert r.status == "no_change" and r.refused_editions == [] and len(_rows(str(web.dir / CA))) == 42
+        # the yes was for these numbers only
+        web.zips["CAGDP2"] = ("Mon, 07 Dec 2026 13:30:00 GMT", _zip({"CAGDP2": _csv("CAGDP2", {k: v for k, v in list(many.items())[6:]})}))
+        assert _go().refused_editions[0]["n"] == 8                               # 14 are gone, 6 of them were accepted
+    finally:
+        db.close()
 
 
 def test_a_table_without_a_zip_is_asked_once_a_month(web, monkeypatch):

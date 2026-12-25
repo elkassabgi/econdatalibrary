@@ -3,6 +3,9 @@
 WHEN A FILE JOINS. tools/publish_bea_regional.py writes the files again with the new keys (core/bea_regional.py, core/bea_four.py).
 A file is refreshed from then on: its keys say so, no switch does. A file with old keys is left alone, and each pass names it:
 two series share one old key there, so a merge would mix them.
+NOTHING JOINS BEFORE THE SWITCH TO OUR OWN SERVER. Without the mark of the switch on this computer (core/cutover.py) every file of
+the five sets waits, whatever its keys say: no question to BEA, no write. Their new names in BEA's calendar start with the mark
+too (release_calendar.after_switch in the registry). The other seven sets do not depend on it.
 
 WHERE THE DATA COME FROM.
   * Regional, 98 tables in 24 zip files of BEA, without the key. A HEAD request asks for the state of a zip (change date, ETag,
@@ -10,15 +13,17 @@ WHERE THE DATA COME FROM.
     edition comes in the pass after its release. OLDER: two zips are older editions than what we hold; they count as loaded
     until BEA changes them.
   * Regional, the seven SAAC tables, have no zip. The service is asked for them once in SERVICE_DAYS.
-  * InputOutput, ITA, GDPbyIndustry: whole tables from the service, few questions. MNE: one question for each file and year; the
-    years come from BEA's own list on each pass, so a new year is seen.
+  * InputOutput, ITA, GDPbyIndustry: whole tables from the service. MNE: one question for each file and year; the years come from
+    BEA's own list on each pass, so a new year is seen. The four sets are asked in full in each cycle: about 640 questions.
 
 ONE ROW IN, ONE ROW OUT. This module only gives the answer as a table. The merge, the limits on numbers that become empty, the
 record of the changed series and the state are those of bea.py. Two checks are added here, because each answer is a whole edition:
   * an edition that is older than the one of the last load is refused;
   * absent(): stored numbers that the answer does not have. A few are kept as last published, like the series that BEA sends no
     value for. More than the limit of bea.py for emptied numbers: the file is refused and a person must look, because two
-    editions would stand in one table."""
+    editions would stand in one table. The old numbers stay, the daily mail names the file each day (Result.refused_editions), and
+    tools/accept_edition.py accepts exactly this loss. Then the new edition goes in, and the numbers that it does not have stay as
+    last published. An edition that is refused is not loaded again until BEA changes it or a person accepts it."""
 from __future__ import annotations
 
 import os
@@ -27,9 +32,11 @@ import tempfile
 import zipfile
 
 import pyarrow as pa
+import pyarrow.parquet as pq
 
 from core import bea_four as B
 from core import bea_regional as R
+from core import cutover
 
 from ... import blob
 from ...error_text import no_request_query
@@ -83,9 +90,12 @@ def _has_prefix(path: str, prefix: str) -> bool:
 
 
 def units(out_dir: str) -> tuple:
-    """(the files with new keys, the files that still wait for them). The empty files of the MNE copies are neither."""
+    """(the files to refresh, the files that wait: for new keys, or all of them for the switch). The empty files of the MNE
+    copies are neither."""
     have = [rel.replace("\\", "/") for rel in blob.list_parquets(out_dir, recursive=True)]
     have = [rel for rel in have if rel.count("/") == 1 and rel.split("/")[0] in SETS]
+    if not cutover.mark_is_here():
+        return [], sorted(have)
     ready, waiting = [], []
     for rel in sorted(have):
         folder, stem = _split(rel)
@@ -101,9 +111,19 @@ def units(out_dir: str) -> tuple:
     return ready, waiting
 
 
-def absent(path: str, tbl: pa.Table, since_year: int) -> dict:
-    """The stored numbers from since_year on that the answer has no row for: {n, of, sample}."""
+def known_absent_path(path: str) -> str:
+    """The file with the numbers of a stored file that a person accepted as gone from BEA's table (a parquet table; the name does
+    not end so, because no reader of the store may take it for data)."""
+    return os.path.join(os.path.dirname(os.path.dirname(path)), f"_accepted_{os.path.basename(os.path.dirname(path))}_"
+                        f"{os.path.basename(path)[:-len('.parquet')]}.cells")
+
+
+def absent(path: str, tbl: pa.Table, since_year: int) -> tuple:
+    """The stored numbers from since_year on that the answer has no row for, without those that a person accepted before:
+    {n, of, sample, id}. id names exactly these numbers. And the table of all of them, the accepted ones too."""
     import duckdb                                                    # noqa: PLC0415
+    raw = blob.read_bytes(known_absent_path(path))
+    known = pq.read_table(pa.BufferReader(raw)) if raw else tbl.select(["series_key", "obs_date"]).slice(0, 0)
     copy = blob.local_copy(path)
     if copy is None:
         raise FileNotFoundError(path)
@@ -111,11 +131,17 @@ def absent(path: str, tbl: pa.Table, since_year: int) -> dict:
         con = duckdb.connect()
         try:
             con.register("answer", tbl.select(["series_key", "obs_date"]))
-            of, n, first = con.execute(
-                "SELECT count(*), count(*) FILTER (WHERE gone), min(k) FILTER (WHERE gone) FROM (SELECT s.series_key || ' ' || "
-                "CAST(s.obs_date AS VARCHAR) k, NOT EXISTS (SELECT 1 FROM answer a WHERE a.series_key = s.series_key AND "
-                "a.obs_date = s.obs_date) gone FROM read_parquet(?) s WHERE s.value IS NOT NULL AND year(s.obs_date) >= ?)",
-                [copy[0], int(since_year)]).fetchone()
+            con.register("known", known)
+            stored = "FROM read_parquet(?) s WHERE s.value IS NOT NULL AND year(s.obs_date) >= ?"
+            what = [copy[0], int(since_year)]
+            of, = con.execute(f"SELECT count(*) {stored}", what).fetchone()
+            con.execute(f"CREATE TEMP TABLE gone AS SELECT s.series_key, s.obs_date {stored} AND NOT EXISTS "
+                        "(SELECT 1 FROM answer a WHERE a.series_key = s.series_key AND a.obs_date = s.obs_date)", what)
+            n, first, name = con.execute(
+                "SELECT count(*), min(k), md5(string_agg(k, chr(10) ORDER BY k)) FROM (SELECT g.series_key || ' ' || "
+                "CAST(g.obs_date AS VARCHAR) k FROM gone g WHERE NOT EXISTS (SELECT 1 FROM known a WHERE "
+                "a.series_key = g.series_key AND a.obs_date = g.obs_date))").fetchone()
+            cells = con.execute("SELECT series_key, obs_date FROM gone").to_arrow_table()
         finally:
             con.interrupt()
             con.close()
@@ -125,7 +151,14 @@ def absent(path: str, tbl: pa.Table, since_year: int) -> dict:
                 os.remove(copy[0])
             except OSError:
                 pass
-    return {"n": int(n), "of": int(of), "sample": first}
+    return {"n": int(n), "of": int(of), "sample": first, "id": name}, cells
+
+
+def know(path: str, cells: pa.Table) -> None:
+    """A person accepted that these numbers are gone, and the edition without them is in the store: they are not asked about again."""
+    out = pa.BufferOutputStream()
+    pq.write_table(cells, out, compression="zstd")
+    blob.write_bytes_atomic(known_absent_path(path), out.getvalue().to_pybytes())
 
 
 class Pass:
@@ -197,6 +230,12 @@ class Pass:
             return bool(last) and (self.today - dt.date.fromisoformat(last)).days < SERVICE_DAYS
         state = self.state(name)
         return f"{READER} {state}" == g.get("zip") or (name in OLDER and state.split("|")[0] == OLDER[name])
+
+    def edition(self, rel: str) -> "str | None":
+        """The edition that BEA has now, when it can be named without a load: the state of the zip."""
+        folder, stem = _split(rel)
+        name = zip_of(stem) if folder == "Regional" else None
+        return self.state(name) if name else None
 
     def whole(self, rel: str) -> bool:
         """Is each answer the whole file? Only MNE is asked for a window of years."""

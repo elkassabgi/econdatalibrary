@@ -41,6 +41,12 @@ def is_cut_over() -> bool:
     return True
 
 
+def mark_is_here() -> bool:
+    """True only when the flag file itself is seen. For work that waits FOR the switch, where "cannot tell" must mean "not
+    yet": the opposite side of is_cut_over(), which guards the frozen copy."""
+    return is_cut_over() and os.path.isfile(FLAG_PATH)
+
+
 def refuse_if_cut_over(what: str) -> None:
     """Raise CutoverRefused naming `what` once the cloud copy is retired."""
     if is_cut_over():

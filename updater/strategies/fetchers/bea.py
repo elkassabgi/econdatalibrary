@@ -76,6 +76,9 @@ SOUND = ("NIPA", "NIUnderlyingDetail", "FixedAssets", "UnderlyingGDPbyIndustry",
          "IntlServTrade", "IntlServSTA")
 # Per-group refresh record (blob-routed): {"<Dataset>/<stem>.parquet": {"last_full": "YYYY-MM-DD"}}.
 GROUP_STATE = "_group_refresh.json"
+# {"<Dataset>/<stem>.parquet": {"id", "by", "at"}}: an edition without some of our numbers that a person accepted
+# (tools/accept_edition.py writes it, this module only reads it).
+ACCEPTED = "_accepted_editions.json"
 # The way the answer is parsed. A group whose last full pull was made with another one gets a full pull again.
 # 2 (2026-12-23): a cell with a mark is stored empty; version 1 (no "parser" on record) stored a 0.
 PARSER = 2
@@ -545,6 +548,13 @@ def update(unit, since) -> Result:
     asked = rekeyed.Pass(ig, M, today)
     same_edition = 0                         # files of the new form whose edition at BEA is the one that we loaded
     kept_absent: list[str] = []              # stored numbers that a whole answer does not have, kept
+    new_series: dict[str, int] = {}          # file -> its keys that the store did not have
+    raw = blob.read_bytes(os.path.join(out_dir, ACCEPTED))
+    accepted = json.loads(raw.decode("utf-8")) if raw else {}
+
+    def _refuse_edition(rel, r):
+        tally.transient_unit(f"{rel}: refused - the new edition has no row for {r['n']:,} of {r['of']:,} stored numbers, "
+                             f"e.g. {r['sample']}; a person must look, stored rows kept")
     discontinued = 0
     unlisted: list[str] = []                 # groups whose table BEA's live list no longer names
     live_lists: dict = {}                    # dataset -> live TableName set (or None), per pass
@@ -575,13 +585,23 @@ def update(unit, since) -> Result:
         if rel in new_form:
             try:
                 same = asked.nothing_new(rel, gstate.get(rel) or {})
+                refused = (gstate.get(rel) or {}).get("refused")
+                refused = refused if (refused and refused["edition"] and refused["edition"] == asked.edition(rel)
+                                      and (accepted.get(rel) or {}).get("id") != refused["id"]) else None
             except Exception as e:                           # noqa: BLE001
                 raise_if_unit_timeout(e)
                 tally.transient_unit(f"{rel}: BEA did not say which edition it has - {type(e).__name__}: {str(e)[:140]}")
                 total += blob.row_count(path)
                 cycle.visit(rel, failed=True)
                 continue
+            if refused:                                      # the same edition as before, and nobody accepted it: not loaded again
+                _refuse_edition(rel, refused)
+                total += blob.row_count(path)
+                cycle.visit(rel, failed=True)
+                continue
             if same:
+                if gstate.get(rel, {}).pop("refused", None):  # BEA is back at the edition that we hold
+                    _save_gstate()
                 same_edition += 1
                 total += blob.row_count(path)
                 cycle.visit(rel)
@@ -656,10 +676,11 @@ def update(unit, since) -> Result:
             cycle.visit(rel, failed=True)
             continue
         fetched_keys = set(tbl.column("series_key").to_pylist())
+        accepts = False
         if rel in new_form:
             missing, dropped = set(), set()
             try:
-                gone = rekeyed.absent(path, tbl, start or 0)
+                gone, gone_cells = rekeyed.absent(path, tbl, start or 0)
             except Exception as e:                           # noqa: BLE001
                 raise_if_unit_timeout(e)
                 tally.transient_unit(f"{rel}: the comparison with the stored file could not read the store - {e!r}")
@@ -667,11 +688,18 @@ def update(unit, since) -> Result:
                 cycle.visit(rel, failed=True)
                 continue
             if gone["n"] > max(EMPTIED_FREE, EMPTIED_MAX_SHARE * gone["of"]):
-                tally.transient_unit(f"{rel}: refused - the new edition has no row for {gone['n']:,} of {gone['of']:,} stored numbers, "
-                                     f"e.g. {gone['sample']}; a person must look, stored rows kept")
-                total += prof["rows"]
-                cycle.visit(rel, failed=True)
-                continue
+                yes = accepted.get(rel) or {}
+                if yes.get("id") != gone["id"]:
+                    g["refused"] = {**gone, "edition": asked.edition(rel),
+                                    "since": (g.get("refused") or {}).get("since") or today.isoformat()}
+                    _save_gstate()
+                    _refuse_edition(rel, gone)
+                    total += prof["rows"]
+                    cycle.visit(rel, failed=True)
+                    continue
+                accepts = True
+                print(f"[{SOURCE}] {rel}: BEA's new edition without {gone['n']:,} of our numbers was accepted by {yes['by']}, "
+                      f"{yes['at'][:10]}; they stay as last published", flush=True)
             if gone["n"]:
                 kept_absent.append(f"{rel}: {gone['n']:,}, e.g. {gone['sample']}")
         else:
@@ -685,6 +713,8 @@ def update(unit, since) -> Result:
                   f"that answered (stored rows kept), e.g. {sorted(dropped)[:3]}", flush=True)
         if tbl.column("value").null_count:
             tbl = _without_new_marked_keys(tbl, all_stored)
+        if rel in new_form and (n_new := len(set(tbl.column("series_key").to_pylist()) - (all_stored or _stored_keys_since(path, 0)))):
+            new_series[rel] = n_new
         numbers = _numbers(tbl)
         lost = None
         if numbers.num_rows < tbl.num_rows:
@@ -808,6 +838,9 @@ def update(unit, since) -> Result:
             g["last_full"], g["parser"] = today.isoformat(), PARSER
         if rel in new_form:
             asked.loaded(rel, g)
+            g.pop("refused", None)
+            if accepts:
+                rekeyed.know(path, gone_cells)
         _save_gstate()
         ds_name = rel.split("/")[0]
         if md and str(md) > frontier_by_ds.get(ds_name, ""):
@@ -820,7 +853,8 @@ def update(unit, since) -> Result:
               + ", ".join(f"{k} {v}" for k, v in sorted(frontier_by_ds.items())), flush=True)
     if old_form:
         by_set = {s: sum(1 for x in old_form if x.startswith(s + "/")) for s in rekeyed.SETS}
-        print(f"[{SOURCE}] NOT refreshed, their keys still have the old form (they collide across tables, R1104): "
+        why = "their keys still have the old form" if rekeyed.cutover.mark_is_here() else "they wait for the switch to our own server"
+        print(f"[{SOURCE}] NOT refreshed, {why} (old keys collide across tables, R1104): "
               + ", ".join(f"{s} {n} file(s)" for s, n in by_set.items() if n), flush=True)
     if same_edition:
         print(f"[{SOURCE}] {same_edition} file(s): BEA was asked and has the edition that we hold, or the next question to "
@@ -828,6 +862,9 @@ def update(unit, since) -> Result:
     if kept_absent:
         print(f"[{SOURCE}] {len(kept_absent)} file(s) hold numbers that BEA's new edition does not have (kept as last "
               f"published): {kept_absent[:5]}", flush=True)
+    if new_series:
+        print(f"[{SOURCE}] {sum(new_series.values()):,} series of {len(new_series)} file(s) are new at BEA. They are in the store; "
+              f"without a catalogue row nobody can find them: {dict(list(new_series.items())[:5])}", flush=True)
     # The frontier of the WHOLE served tree, for the reason _tree_frontier gives.
     if discontinued:
         print(f"[{SOURCE}] {discontinued} discontinued group(s) skipped until their yearly full "
@@ -871,6 +908,9 @@ def update(unit, since) -> Result:
             g["emptied"] = [x for x in g["emptied"] if x["noted_utc"] >= oldest]
             losses += [{"group": rel, **x} for x in g["emptied"] if x.get("merged")]
     res.withdrawn_numbers = losses or None
+    # all that wait for a person now; an empty list takes the earlier ones out of the mail
+    res.refused_editions = [{"group": rel, **gstate[rel]["refused"]} for rel in sorted(new_form)
+                            if (gstate.get(rel) or {}).get("refused")]
     if no_value:
         # ONE summary line in the run log. NOT appended to res.error (review R1116): the digest never
         # prints the error of an ok row, so the claim it would be seen there was false, and an

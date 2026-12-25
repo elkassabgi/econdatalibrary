@@ -628,6 +628,16 @@ def test_the_hard_limit_through_run_once(store, monkeypatch, real_run):
     assert not st.get_unit("bea", "_all")["last_success_utc"]
 
 
+def test_the_editions_that_wait_go_through_run_once_into_the_state(store, monkeypatch, real_run):
+    _O, run, st = real_run
+    from updater.strategies.base import Result
+    wait = {"group": "Regional/T.parquet", "since": "2026-12-02", "n": 6, "of": 40, "sample": "T:1:00000 2025-12-31", "id": "a" * 32}
+    for said, there in (([wait], 1), (None, 1), ([{**wait, "group": "Regional/U.parquet"}, wait], 2), ([], 0)):
+        monkeypatch.setattr(bea, "update", lambda unit, since: Result(status="no_change", obs=1, refused_editions=said))
+        run()
+        assert st.db.execute("SELECT count(*) FROM editions_refused").fetchone()[0] == there, said
+
+
 def test_the_receipt_is_read_from_the_state(tmp_path, monkeypatch):
     from updater.state import StateStore
     monkeypatch.setattr(bea.config, "STATE_DB", str(tmp_path / "state.db"))
@@ -833,7 +843,7 @@ def test_a_series_with_marks_only_gets_no_csv_and_is_no_failure(monkeypatch, mar
     from updater import config, derive
     monkeypatch.setattr(config, "NO_VALUES_MARKS", marks_on)
 
-    def body(sid):
+    def body(sid, rows_of=None):
         if sid == "bea:X:1":
             raise _no_numbers(sid, "withheld")
         if sid == "bea:X:3":
